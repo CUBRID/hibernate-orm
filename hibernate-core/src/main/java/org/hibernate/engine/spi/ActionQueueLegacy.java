@@ -19,7 +19,6 @@ import org.hibernate.AssertionFailure;
 import org.hibernate.HibernateException;
 import org.hibernate.Internal;
 import org.hibernate.PropertyValueException;
-import org.hibernate.Session;
 import org.hibernate.action.internal.AbstractEntityInsertAction;
 import org.hibernate.action.internal.BulkOperationCleanupAction;
 import org.hibernate.action.internal.CollectionAction;
@@ -39,8 +38,6 @@ import org.hibernate.action.queue.spi.CollectionMutationInput;
 import org.hibernate.action.queue.spi.CollectionTransition;
 import org.hibernate.action.spi.BeforeTransactionCompletionProcess;
 import org.hibernate.action.spi.Executable;
-import org.hibernate.audit.ModificationType;
-import org.hibernate.audit.spi.AuditWriter;
 import org.hibernate.boot.spi.SessionFactoryOptions;
 import org.hibernate.engine.internal.TransactionCompletionCallbacksImpl;
 import org.hibernate.engine.internal.FlushProcessingContext;
@@ -692,21 +689,6 @@ public class ActionQueueLegacy implements org.hibernate.action.queue.spi.ActionQ
 			// One such pending batch could be the pessimistic version increment for an entity
 			session.getJdbcCoordinator().executeBatch();
 		}
-	}
-
-	@Override
-	public void setAuditChangesetContext(Object changelog, Session changesetSession) {
-		session.getAuditWorkQueue().setChangesetContext( changelog, changesetSession );
-	}
-
-	@Override
-	public void addAuditEntry(
-			EntityKey entityKey,
-			Object entity,
-			Object[] values,
-			ModificationType modificationType,
-			AuditWriter writer) {
-		session.getAuditWorkQueue().enqueue( entityKey, entity, values, modificationType, writer, session );
 	}
 
 	/**

@@ -8,10 +8,13 @@ import jakarta.persistence.SecondaryTable;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 
+import org.hibernate.annotations.DynamicInsert;
 import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.annotations.OptimisticLockType;
 import org.hibernate.annotations.OptimisticLocking;
+import org.hibernate.sql.spi.mutation.MutationOperation;
 import org.hibernate.sql.spi.mutation.jdbc.MergeOperation;
+import org.hibernate.testing.orm.junit.JiraKey;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -155,6 +158,28 @@ public abstract class AbstractOptionalSecondaryRowTest {
 		assertNoDetailRow( scope, 2 );
 	}
 
+	@Test
+	void statelessUpsertReusesStatementsAcrossRows(SessionFactoryScope scope) {
+		scope.inTransaction( session -> session.persist( new Memo( 2, "second" ) ) );
+
+		scope.inStatelessTransaction( session -> {
+			var first = new Memo( 1, "first update" );
+			session.upsert( first );
+			session.upsert( new Memo( 2, "second update" ) );
+			first.text = "last update";
+			session.upsert( first );
+		} );
+
+		scope.inSession( session -> {
+			var first = session.find( Memo.class, 1 );
+			assertThat( first.text ).isEqualTo( "last update" );
+			assertThat( first.version ).isEqualTo( 2 );
+			var second = session.find( Memo.class, 2 );
+			assertThat( second.text ).isEqualTo( "second update" );
+			assertThat( second.version ).isEqualTo( 1 );
+		} );
+	}
+
 	private static void assertNoDetailRow(SessionFactoryScope scope, int id) {
 		scope.inTransaction( session -> assertThat( session
 				.createNativeQuery( "select count(*) from optional_shipment_detail where id = :id", Long.class )
@@ -169,9 +194,12 @@ public abstract class AbstractOptionalSecondaryRowTest {
 
 	// Memo has no omitted columns, so its mutation identifies the dialect's usual strategy.
 	private static boolean usesOptionalTableMerge(SessionFactoryScope scope) {
-		return scope.getSessionFactory().getMappingMetamodel().getEntityDescriptor( Memo.class )
-				.getUpdateCoordinator().getStaticMutationOperationGroup()
-				.getOperation( "optional_memo_detail" ) instanceof MergeOperation;
+		return detailOperation( scope, Memo.class, "optional_memo_detail" ) instanceof MergeOperation;
+	}
+
+	private static MutationOperation detailOperation(SessionFactoryScope scope, Class<?> entity, String table) {
+		return scope.getSessionFactory().getMappingMetamodel().getEntityDescriptor( entity )
+				.getUpdateCoordinator().getStaticMutationOperationGroup().getOperation( table );
 	}
 
 	@Test
@@ -305,6 +333,41 @@ public abstract class AbstractOptionalSecondaryRowTest {
 		scope.inTransaction( session -> assertThat( session.find( Memo.class, 1 ).text ).isEqualTo( "restored" ) );
 	}
 
+	/// A dynamic insert or update does not change how an optional row is written.
+	/// A dynamic update assigns only the dirty column, and a column it leaves
+	/// alone keeps the row.
+	@Test
+	@JiraKey("HHH-21299")
+	void dynamicMappingUsesTheUsualStrategy(SessionFactoryScope scope) {
+		assertThat( detailOperation( scope, DynamicMemo.class, "optional_dynamic_memo_detail" ) )
+				.hasSameClassAs( detailOperation( scope, Memo.class, "optional_memo_detail" ) );
+		scope.inTransaction( session -> session.persist( new DynamicMemo( 1, "code", "text" ) ) );
+		scope.inTransaction( session -> {
+			session.find( DynamicMemo.class, 1 ).text = null;
+			scope.getCollectingStatementObserver().clear();
+		} );
+		if ( usesOptionalTableMerge( scope ) ) {
+			assertThat( scope.getCollectingStatementObserver().getSqlQueries() )
+					.filteredOn( sql -> sql.contains( "optional_dynamic_memo_detail" ) )
+					.singleElement().asString().startsWith( "merge into optional_dynamic_memo_detail " );
+		}
+		scope.inTransaction( session -> {
+			final var memo = session.find( DynamicMemo.class, 1 );
+			assertThat( memo.text ).isNull();
+			assertThat( memo.code ).isEqualTo( "code" );
+			memo.code = null;
+		} );
+		scope.inTransaction( session -> assertThat( session
+				.createNativeQuery( "select count(*) from optional_dynamic_memo_detail", Long.class )
+				.getSingleResult() ).isZero() );
+		scope.inTransaction( session -> session.find( DynamicMemo.class, 1 ).text = "restored" );
+		scope.inTransaction( session -> {
+			final var memo = session.find( DynamicMemo.class, 1 );
+			assertThat( memo.text ).isEqualTo( "restored" );
+			assertThat( memo.code ).isNull();
+		} );
+	}
+
 	@Entity(name = "Shipment")
 	@Table(name = "optional_shipment")
 	@SecondaryTable(name = "optional_shipment_detail")
@@ -365,6 +428,29 @@ public abstract class AbstractOptionalSecondaryRowTest {
 
 		Memo(Integer id, String text) {
 			this.id = id;
+			this.text = text;
+		}
+	}
+
+	@Entity(name = "DynamicMemo")
+	@Table(name = "optional_dynamic_memo")
+	@SecondaryTable(name = "optional_dynamic_memo_detail")
+	@DynamicInsert
+	@DynamicUpdate
+	public static class DynamicMemo {
+		@Id
+		Integer id;
+		@Column(table = "optional_dynamic_memo_detail")
+		String code;
+		@Column(table = "optional_dynamic_memo_detail")
+		String text;
+
+		DynamicMemo() {
+		}
+
+		DynamicMemo(Integer id, String code, String text) {
+			this.id = id;
+			this.code = code;
 			this.text = text;
 		}
 	}

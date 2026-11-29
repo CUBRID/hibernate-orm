@@ -3,16 +3,12 @@ package org.hibernate.action.queue.spi;
 import org.hibernate.HibernateException;
 import org.hibernate.Incubating;
 import org.hibernate.PropertyValueException;
-import org.hibernate.Session;
 import org.hibernate.action.internal.BulkOperationCleanupAction;
 import org.hibernate.action.internal.EntityDeleteAction;
 import org.hibernate.action.internal.EntityIdentityInsertAction;
 import org.hibernate.action.internal.EntityInsertAction;
 import org.hibernate.action.internal.EntityUpdateAction;
 import org.hibernate.action.internal.OrphanRemovalAction;
-import org.hibernate.audit.ModificationType;
-import org.hibernate.audit.spi.AuditWriter;
-import org.hibernate.engine.spi.EntityKey;
 import org.hibernate.engine.spi.TransactionCompletionCallbacks;
 
 import java.io.IOException;
@@ -198,36 +194,6 @@ public interface ActionQueue extends TransactionCompletionCallbacks {
 
 	/// Execute actions before transaction completion.
 	void beforeTransactionCompletion();
-
-	/// Record the changelog context generated while binding legacy audit mutations.
-	///
-	/// @apiNote This hook exists for [org.hibernate.engine.spi.ActionQueueLegacy], whose audit work queue
-	/// receives changelog context as a side effect of resolving the current changeset id. The graph
-	/// queue resolves changelog context directly from the session and ignores this callback.
-	///
-	/// @param changelog The changelog entity instance
-	/// @param changesetSession The child session used to persist the changelog entity
-	void setAuditChangesetContext(Object changelog, Session changesetSession);
-
-	/// Queue the audit log entry of a mutation which a mutation coordinator executed for an
-	/// audited entity, to be written when the transaction completes.
-	///
-	/// @apiNote [org.hibernate.action.queue.internal.GraphBasedActionQueue] executes an `IDENTITY`
-	/// insert through the insert coordinator of the entity as soon as it is queued. The audit
-	/// entry of that insert must be merged with the later changes to the entity, which that
-	/// queue collects itself.
-	///
-	/// @param entityKey The key of the entity
-	/// @param entity The entity instance
-	/// @param values The state of the entity
-	/// @param modificationType The kind of mutation
-	/// @param writer Writes the audit row for [org.hibernate.engine.spi.ActionQueueLegacy]
-	void addAuditEntry(
-			EntityKey entityKey,
-			Object entity,
-			Object[] values,
-			ModificationType modificationType,
-			AuditWriter writer);
 
 	/// Execute actions after transaction completion.
 	///

@@ -5,6 +5,7 @@ import java.util.Set;
 
 import jakarta.annotation.Nullable;
 
+import org.hibernate.Internal;
 import org.hibernate.Session;
 import org.hibernate.annotations.Changelog;
 import org.hibernate.audit.EntityTrackingChangesetListener;
@@ -13,10 +14,10 @@ import org.hibernate.collection.spi.PersistentCollection;
 import org.hibernate.engine.spi.EntityEntry;
 import org.hibernate.engine.spi.EntityKey;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
-import org.hibernate.engine.spi.TransactionCompletionCallbacks;
 import org.hibernate.persister.collection.CollectionPersister;
 import org.hibernate.persister.collection.mutation.CollectionAuditSupport;
-import org.hibernate.persister.entity.mutation.AuditMutationWriter;
+import org.hibernate.persister.entity.EntityPersister;
+import org.hibernate.persister.entity.mutation.EntityAuditSupport;
 
 import static org.hibernate.internal.util.NullnessUtil.castNonNull;
 
@@ -24,10 +25,11 @@ import static org.hibernate.internal.util.NullnessUtil.castNonNull;
  * Transaction-scoped queue for deferred audit row writes.
  * <p>
  * Mutation coordinators enqueue audit entries instead of writing
- * them inline during flush. Entries are keyed by
- * {@link EntityKey}. When the same entity is modified
- * multiple times within a transaction, entries are merged
- * according to the following merge rules:
+ * them inline during flush. An entry holds no entity state, since
+ * an audit row is copied from a row which the database holds.
+ * Entries are keyed by {@link EntityKey}. When the same entity
+ * is modified multiple times within a transaction, entries are
+ * merged according to the following merge rules:
  * <ul>
  *     <li>ADD + MOD -> ADD (with latest state)
  *     <li>ADD + DEL -> entries cancel out (no audit row)
@@ -35,59 +37,42 @@ import static org.hibernate.internal.util.NullnessUtil.castNonNull;
  *     <li>MOD + DEL -> DEL
  *     <li>DEL + ADD -> MOD (entity re-created with potentially different state)
  * </ul>
- * All audit rows (INSERT + optional REVEND UPDATE) are written
- * at {@code beforeTransactionCompletion}.
+ * All audit rows (INSERT + optional REVEND UPDATE) are written by the
+ * transaction owner after completion callbacks and shared-session flushes,
+ * before the physical commit.
  *
- * @see AuditWriter
+ * @see EntityAuditSupport
  * @since 7.4
  */
-public class AuditWorkQueue implements TransactionCompletionCallbacks.BeforeCompletionCallback {
-	private final AuditChangeSet<AuditWriter, CollectionAuditWriter> changeSet = new AuditChangeSet<>();
-	private EntityTrackingChangesetListener trackingListener;
+public class AuditWorkQueue {
+	private final AuditChangeSet<EntityAuditSupport, CollectionAuditWriter> changeSet = new AuditChangeSet<>();
 	private Object changelog;
 	private @Nullable Session changesetSession;
-	private boolean registered;
 
 	/**
 	 * Enqueue an audit entry for deferred writing. If an entry
 	 * for the same entity already exists, the entries are merged.
 	 *
 	 * @param entityKey the entity key (reused from the persistence context)
-	 * @param entity the entity instance (may be null for delete)
-	 * @param values the entity state
 	 * @param modificationType the modification type (ADD/MOD/DEL)
-	 * @param writer callback to perform the actual write
-	 * @param session the current session
+	 * @param support writes the audit rows of the entity
 	 */
 	public void enqueue(
 			EntityKey entityKey,
-			Object entity,
-			Object[] values,
 			ModificationType modificationType,
-			AuditWriter writer,
-			SharedSessionContractImplementor session) {
-		registerEntityCallbacks( session );
-		changeSet.addEntityChange( entityKey, entity, values, modificationType, writer );
+			EntityAuditSupport support) {
+		changeSet.addEntityChange( entityKey, modificationType, support );
 	}
 
-	public void indexedElementChanged(EntityEntry entry, Object entity, SharedSessionContractImplementor session) {
-		registerEntityCallbacks( session );
-		changeSet.addIndexedElementChange( entry, entity, persister -> (AuditWriter) persister.getUpdateCoordinator() );
-	}
-
-	private void registerEntityCallbacks(SharedSessionContractImplementor session) {
-		if ( !registered ) {
-			registerCallbacks( session );
-			trackingListener = resolveTrackingListener( session );
-			registered = true;
-		}
+	public void indexedElementChanged(EntityEntry entry) {
+		changeSet.addIndexedElementChange( entry, EntityPersister::getEntityAuditSupport );
 	}
 
 	/**
 	 * Enqueue a collection for deferred audit row writing.
 	 * On first enqueue, the current snapshot is captured. Subsequent
-	 * enqueues for the same collection are ignored; the diff will be
-	 * computed at transaction completion against the original snapshot.
+	 * enqueues retain the latest collection wrapper; the diff is computed
+	 * at transaction completion against the original snapshot.
 	 *
 	 * @param collectionPersister the collection persister
 	 * @param collection the persistent collection
@@ -103,24 +88,13 @@ public class AuditWorkQueue implements TransactionCompletionCallbacks.BeforeComp
 			Object originalSnapshot,
 			CollectionAuditWriter writer,
 			SharedSessionContractImplementor session) {
-		if ( !registered ) {
-			registerCallbacks( session );
-			registered = true;
-		}
-		// Only store the first snapshot; subsequent flushes are ignored,
-		// the diff at completion will use original vs final state
+		// Retain the first snapshot and the last wrapper, including across shared sessions.
 		changeSet.addCollectionChange( collectionPersister, collection, collectionKey, originalSnapshot, writer );
 
-		final var ownerPersister = collectionPersister.getOwnerEntityPersister();
 		final var ownerChange = CollectionAuditSupport.resolveOwnerAuditChange(
 				collectionPersister, collectionKey, collection, session );
 		if ( ownerChange != null ) {
-			if ( trackingListener == null ) {
-				trackingListener = resolveTrackingListener( session );
-			}
-			changeSet.addEntityChange(
-					ownerChange.entityKey(), ownerChange.entity(), ownerChange.values(), ModificationType.MOD,
-					new AuditMutationWriter( ownerPersister, session.getFactory() ) );
+			changeSet.addEntityChange( ownerChange.entityKey(), ModificationType.MOD, ownerChange.ownerMutationSupport() );
 		}
 	}
 
@@ -136,27 +110,23 @@ public class AuditWorkQueue implements TransactionCompletionCallbacks.BeforeComp
 		this.changesetSession = changesetSession;
 	}
 
-	@Override
-	public void doBeforeTransactionCompletion(SharedSessionContractImplementor session) {
+	/// Write the merged audit changes after all participating sessions have flushed.
+	public void writeAuditRows(SharedSessionContractImplementor session) {
 		try {
+			if ( changeSet.isEmpty() ) {
+				return;
+			}
+			// Resolve once at execution, independently of which kind of work was enqueued first.
+			final var trackingListener = resolveTrackingListener( session );
+			final var entityChanges = changeSet.entityChanges();
 			// Entity audit rows first
-			for ( var entry : changeSet.entityChanges() ) {
+			for ( var entry : entityChanges ) {
 				final var entityKey = entry.entityKey();
-				entry.entityAuditHandler().writeAuditRow(
-						entityKey,
-						entry.entity(),
-						entry.values(),
+				entry.entityAuditHandler().writeModification(
+						entityKey.getIdentifier(),
 						entry.modificationType(),
 						session
 				);
-				if ( trackingListener != null ) {
-					trackingListener.entityChanged(
-							entityKey.getPersister().getMappedClass(),
-							entityKey.getIdentifier(),
-							entry.modificationType(),
-							changelog
-					);
-				}
 			}
 			// Collection audit rows (diff original snapshot vs final state)
 			for ( var entry : changeSet.collectionChanges() ) {
@@ -167,6 +137,19 @@ public class AuditWorkQueue implements TransactionCompletionCallbacks.BeforeComp
 						session
 				);
 			}
+			if ( trackingListener != null ) {
+				// Complete every audit write before notifying listeners, including the final JDBC batch.
+				session.getJdbcCoordinator().executeBatch();
+				for ( var entry : entityChanges ) {
+					final var entityKey = entry.entityKey();
+					trackingListener.entityChanged(
+							entityKey.getPersister().getMappedClass(),
+							entityKey.getIdentifier(),
+							entry.modificationType(),
+							changelog
+					);
+				}
+			}
 			// Populate @ModifiedEntities on the changelog entity
 			populateModifiedEntityNames( session );
 		}
@@ -175,23 +158,19 @@ public class AuditWorkQueue implements TransactionCompletionCallbacks.BeforeComp
 		}
 	}
 
-	private void registerCallbacks(SharedSessionContractImplementor session) {
-		final var callbacks = session.getTransactionCompletionCallbacks();
-		callbacks.registerCallback( this );
-		// Rollback never invokes the before-completion writer. Release its pending
-		// work and registration so the next transaction can register a fresh writer.
-		callbacks.registerCallback( (success, completingSession) -> clear() );
-	}
-
-	private void clear() {
+	/// Discard pending work when writing finishes or the owning transaction completes.
+	@Internal
+	public void clear() {
 		changeSet.clear();
-		trackingListener = null;
 		changelog = null;
 		changesetSession = null;
-		registered = false;
 	}
 
 	private void populateModifiedEntityNames(SharedSessionContractImplementor session) {
+		// All entity changes may have canceled, leaving only empty collection work.
+		if ( changelog == null ) {
+			return;
+		}
 		final var supplier = ChangelogSupplier.resolve( session.getFactory().getServiceRegistry() );
 		if ( supplier != null && supplier.getModifiedEntitiesProperty() != null ) {
 			final var persister = session.getEntityPersister(

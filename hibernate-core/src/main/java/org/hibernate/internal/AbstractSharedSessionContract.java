@@ -24,8 +24,8 @@ import org.hibernate.CacheMode;
 import org.hibernate.EntityNameResolver;
 import org.hibernate.StatementObserver;
 import org.hibernate.audit.AuditLog;
-import org.hibernate.audit.spi.ChangelogSupplier;
 import org.hibernate.audit.spi.AuditWorkQueue;
+import org.hibernate.temporal.spi.HistoryWorkQueue;
 import org.hibernate.Filter;
 import org.hibernate.HibernateException;
 import org.hibernate.Interceptor;
@@ -225,6 +225,11 @@ abstract class AbstractSharedSessionContract
 
 	private final boolean autoJoinTransactions;
 	private final boolean isTransactionCoordinatorShared;
+	/// The session whose transaction this session shares, if any. A changeset
+	/// belongs to a transaction, so its identifier, and the history and audit
+	/// work pending for it, are held by the session which owns the transaction.
+	@Nullable
+	private transient final SharedSessionContractImplementor transactionOwner;
 	private final boolean isInterceptorShared;
 	private final boolean shouldReleaseInterceptor;
 	@Nonnull
@@ -249,8 +254,6 @@ abstract class AbstractSharedSessionContract
 
 	@Nullable
 	private transient Object currentChangesetId;
-	@Nullable
-	private transient Object currentChangesetContext;
 
 	private boolean criteriaCopyTreeEnabled;
 	private boolean criteriaPlanCacheEnabled;
@@ -315,6 +318,7 @@ abstract class AbstractSharedSessionContract
 		if ( options instanceof SharedSessionCreationOptions sharedOptions
 				&& sharedOptions.isTransactionCoordinatorShared() ) {
 			isTransactionCoordinatorShared = true;
+			transactionOwner = sharedOptions.getTransactionOwner();
 			if ( options.getConnection() != null ) {
 				throw new SessionException( "Cannot simultaneously share transaction context and specify connection" );
 			}
@@ -346,6 +350,7 @@ abstract class AbstractSharedSessionContract
 		}
 		else {
 			isTransactionCoordinatorShared = false;
+			transactionOwner = null;
 			autoJoinTransactions = options.shouldAutoJoinTransactions();
 			connectionHandlingMode = options.getPhysicalConnectionHandlingMode();
 			jdbcSessionContext = createJdbcSessionContext( options.getStatementObserver(), statementInspector );
@@ -930,7 +935,10 @@ abstract class AbstractSharedSessionContract
 	}
 
 	protected void removeSharedSessionTransactionObserver(@Nonnull TransactionCoordinator transactionCoordinator) {
-		transactionCoordinator.invalidate();
+		// A child closing must not invalidate the transaction still owned by its parent.
+		if ( !isTransactionCoordinatorShared ) {
+			transactionCoordinator.invalidate();
+		}
 	}
 
 	protected void prepareForAutoClose() {
@@ -1222,7 +1230,10 @@ abstract class AbstractSharedSessionContract
 
 	@Override
 	public Object getCurrentChangesetIdentifier() {
-		if ( currentChangesetId != null ) {
+		if ( transactionOwner != null ) {
+			return transactionOwner.getCurrentChangesetIdentifier();
+		}
+		else if ( currentChangesetId != null ) {
 			return currentChangesetId;
 		}
 		else if ( isTransactionInProgress() ) {
@@ -1242,25 +1253,7 @@ abstract class AbstractSharedSessionContract
 	}
 
 	private Object generateCurrentChangesetIdentifier() {
-		if ( changesetIdSupplier == null ) {
-			return null;
-		}
-		if ( changesetIdSupplier instanceof ChangelogSupplier<?> changelogSupplier ) {
-			final var changesetContext = changelogSupplier.generateContext( this );
-			currentChangesetContext = changesetContext;
-			changelogSupplier.registerLegacyContext( this, changesetContext );
-			return changesetContext.changesetId();
-		}
-		return changesetIdSupplier.generateIdentifier( this );
-	}
-
-	@Override
-	public @Nullable Object getCurrentChangesetContext() {
-		if ( currentChangesetContext != null ) {
-			return currentChangesetContext;
-		}
-		getCurrentChangesetIdentifier();
-		return currentChangesetContext;
+		return changesetIdSupplier == null ? null : changesetIdSupplier.generateIdentifier( this );
 	}
 
 	@Override
@@ -1323,7 +1316,12 @@ abstract class AbstractSharedSessionContract
 
 	protected void clearTransactionStartInstant() {
 		currentChangesetId = null;
-		currentChangesetContext = null;
+		if ( auditWorkQueue != null ) {
+			auditWorkQueue.clear();
+		}
+		if ( historyWorkQueue != null ) {
+			historyWorkQueue.clear();
+		}
 	}
 
 	@Override
@@ -1536,14 +1534,43 @@ abstract class AbstractSharedSessionContract
 		}
 	}
 
-	private AuditWorkQueue auditWorkQueue;
+	@Override
+	public void beforeTransactionCommit() {
+		// Current rows must include the work of callbacks and every shared session.
+		jdbcCoordinator.executeBatch();
+		if ( historyWorkQueue != null ) {
+			historyWorkQueue.writeRevisions( this );
+		}
+		if ( auditWorkQueue != null ) {
+			auditWorkQueue.writeAuditRows( this );
+		}
+		jdbcCoordinator.executeBatch();
+	}
+
+	private transient AuditWorkQueue auditWorkQueue;
 
 	@Override
 	public AuditWorkQueue getAuditWorkQueue() {
+		if ( transactionOwner != null ) {
+			return transactionOwner.getAuditWorkQueue();
+		}
 		if ( auditWorkQueue == null ) {
 			auditWorkQueue = new AuditWorkQueue();
 		}
 		return auditWorkQueue;
+	}
+
+	private transient HistoryWorkQueue historyWorkQueue;
+
+	@Override
+	public HistoryWorkQueue getHistoryWorkQueue() {
+		if ( transactionOwner != null ) {
+			return transactionOwner.getHistoryWorkQueue();
+		}
+		if ( historyWorkQueue == null ) {
+			historyWorkQueue = new HistoryWorkQueue();
+		}
+		return historyWorkQueue;
 	}
 
 	@Override
