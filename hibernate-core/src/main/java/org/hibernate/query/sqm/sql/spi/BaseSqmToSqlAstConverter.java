@@ -496,6 +496,7 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 	private final EntityGraphTraversalState entityGraphTraversalState;
 
 	private int fetchDepth;
+	private int subqueryDepth;
 	private String currentBagRole;
 	private boolean resolvingCircularFetch;
 	private boolean deduplicateSelectionItems;
@@ -9244,6 +9245,10 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 									registerFetchOptions( fetchablePath,
 											FetchOptions.of( null, null, null, FetchMethod.BY_SUBQUERY ) );
 								}
+								else if ( profileFetch.getMethod() == FetchStyle.NESTED ) {
+									registerFetchOptions( fetchablePath,
+											FetchOptions.of( null, null, null, FetchMethod.NESTED ) );
+								}
 								if ( shouldExplicitFetch( maxDepth, fetchable ) ) {
 									explicitFetch = true;
 								}
@@ -9267,6 +9272,11 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 
 			// lastly, account for any app-defined max-fetch-depth
 			if ( maxDepth != null && fetchDepth >= maxDepth ) {
+				joined = false;
+			}
+
+			// the rows of a subquery are the elements of a collection, a joined collection would repeat them
+			if ( joined && subqueryDepth > 0 && fetchable instanceof PluralAttributeMapping ) {
 				joined = false;
 			}
 
@@ -9406,6 +9416,30 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		final R result = action.apply( fetchParent );
 		processingState.setNestingFetchParent( nestingFetchParent );
 		return result;
+	}
+
+	@Override
+	public <R> R withSubquery(QuerySpec subquery, Supplier<R> action) {
+		pushProcessingState( new SqlAstQueryPartProcessingStateImpl(
+				subquery,
+				getCurrentProcessingState(),
+				this,
+				currentClauseStack::getCurrent,
+				true
+		) );
+		subqueryDepth++;
+		try {
+			return action.get();
+		}
+		finally {
+			subqueryDepth--;
+			popProcessingStateStack();
+		}
+	}
+
+	@Override
+	public boolean isInSubquery() {
+		return subqueryDepth > 0;
 	}
 
 	@Override
