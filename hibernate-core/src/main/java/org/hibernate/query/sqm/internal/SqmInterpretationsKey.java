@@ -30,6 +30,8 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 					keySource.unnamedParameterIndices(),
 					query instanceof SqmStatement<?> statement ? statement.cacheHashCode() : query.hashCode(),
 					keySource.getResultType(),
+					keySource.getQueryOptions().hasLimit(),
+					keySource.getQueryOptions().getTupleTransformer() != null,
 					lockOptions,
 					memoryEfficientDefensiveSetCopy( keySource.getLoadQueryInfluencers().getEnabledFetchProfileNames() ),
 					keySource.getLoadQueryInfluencers().getTemporalIdentifier() != null,
@@ -92,6 +94,10 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 	@Nullable
 	private final int[] unnamedParameterIndices;
 	private final Class<?> resultType;
+	// Collection fetch pagination may move the limit into a derived table.
+	private final boolean hasLimit;
+	// A tuple transformer may require numbering rows before profile collection joins.
+	private final boolean hasTupleTransformer;
 	private final LockOptions lockOptions;
 	private final Collection<String> enabledFetchProfiles;
 	private final boolean historical;
@@ -106,6 +112,8 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 			@Nullable int[] unnamedParameterIndices,
 			int hashCode,
 			Class<?> resultType,
+			boolean hasLimit,
+			boolean hasTupleTransformer,
 			LockOptions lockOptions,
 			Collection<String> enabledFetchProfiles,
 			boolean historical,
@@ -119,6 +127,8 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 		this.unnamedParameterIndices = unnamedParameterIndices;
 		this.hashCode = hashCode;
 		this.resultType = resultType;
+		this.hasLimit = hasLimit;
+		this.hasTupleTransformer = hasTupleTransformer;
 		this.lockOptions = lockOptions;
 		this.enabledFetchProfiles = enabledFetchProfiles;
 	}
@@ -130,6 +140,8 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 				unnamedParameterIndices,
 				hashCode,
 				resultType,
+				hasLimit,
+				hasTupleTransformer,
 				// Since lock options might be mutable, we need a copy for the cache key
 				lockOptions.makeDefensiveCopy(),
 				enabledFetchProfiles,
@@ -158,6 +170,8 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 				: ((SqmStatement<?>) query).isCompatible( that.query ) )
 			&& Arrays.equals( this.unnamedParameterIndices, that.unnamedParameterIndices )
 			&& Objects.equals( this.resultType, that.resultType )
+			&& this.hasLimit == that.hasLimit
+			&& this.hasTupleTransformer == that.hasTupleTransformer
 			&& Objects.equals( this.lockOptions, that.lockOptions )
 			&& Objects.equals( this.enabledFetchProfiles, that.enabledFetchProfiles )
 			&& this.historical == that.historical

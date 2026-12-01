@@ -511,6 +511,8 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 	 */
 	private Map<String, String> cteNameMapping;
 	private boolean containsCollectionFetches;
+	private final Set<TableGroup> profileCollectionFetches = new HashSet<>();
+	private final boolean preserveQueryRows;
 	private boolean trackSelectionsForGroup;
 	private SyntheticTableGroupDescriptor syntheticTableGroupDescriptor;
 
@@ -566,6 +568,7 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		this.deduplicateSelectionItems = request.deduplicateSelectionItems();
 
 		if ( statement instanceof SqmSelectStatement<?> selectStatement ) {
+			preserveQueryRows = shouldPreserveQueryRows( selectStatement, request );
 			// NOTE: note the difference here between `JpaSelection#getSelectionItems`
 			//		and `SqmSelectClause#getSelections`.
 			//
@@ -595,6 +598,7 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		}
 		else {
 			this.domainResults = null;
+			preserveQueryRows = false;
 			this.entityGraphTraversalState = null;
 		}
 
@@ -610,6 +614,24 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 				parameterMapping.getParameterResolutions()
 						.getJpaCriteriaParamResolutions();
 		this.domainModel = creationContext.getMappingMetamodel();
+	}
+
+	private boolean shouldPreserveQueryRows(
+			SqmSelectStatement<?> selectStatement, SqmTranslationRequest<?> request) {
+		final var selections = selectStatement.getQueryPart().getFirstQuerySpec().getSelectClause().getSelections();
+		final var selectedType = selections.size() == 1
+				? selections.get( 0 ).getSelectableNode().getJavaTypeIfKnown()
+				: null;
+		final var resultType = request.resultType();
+		// Explicit collection fetches retain their existing result and pagination semantics.
+		return !selectStatement.containsCollectionFetches()
+				&& ( getDialect().getWindowFunctionSupport().supports( WindowFunctionSupport.Feature.WINDOW_FUNCTIONS )
+						|| creationContext.getSessionFactory().getQueryEngine().getSqmFunctionRegistry()
+								.findFunctionDescriptor( "rownum" ) != null )
+				&& ( selectedType == null || creationContext.getMappingMetamodel().findEntityDescriptor( selectedType ) == null
+						|| request.queryOptions().getTupleTransformer() != null
+						|| resultType != null && resultType != Object.class
+								&& creationContext.getMappingMetamodel().findEntityDescriptor( resultType ) == null );
 	}
 
 	private SessionFactoryImplementor getSessionFactory() {
@@ -2156,7 +2178,19 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 			}
 		}
 
-		if ( sqlQueryPart.isRoot() && queryOptions.isLimitInMemoryEnabled() == TRUE ) {
+		if ( sqlQueryPart.isRoot() && sqlQueryPart == sqlQueryPart.getFirstQuerySpec()
+				&& needsResultRowIdentifier() ) {
+			if ( canPushPaginationDown( sqmQueryPart, sqlQueryPart.getFirstQuerySpec() ) ) {
+				applyOffsetAndFetch( sqmQueryPart, sqlQueryPart );
+				if ( sqlQueryPart.getOffsetClauseExpression() == null
+						&& sqlQueryPart.getFetchClauseExpression() == null ) {
+					applyQueryOptionsOffsetAndFetch( sqlQueryPart );
+				}
+			}
+			registerQueryTransformer( new CollectionFetchPaginationQueryTransformer(
+					queryOptions.isScrollExecution(), profileCollectionFetches ) );
+		}
+		else if ( sqlQueryPart.isRoot() && queryOptions.isLimitInMemoryEnabled() == TRUE ) {
 			// Suppress SQL-level pagination for the top-level query so the runtime
 			// can apply the requested slice in memory instead.
 		}
@@ -2197,6 +2231,10 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 			sqlQueryPart.setFetchClauseExpression( fetchExpression, fetchClauseType );
 		}
 		inferrableTypeAccessStack.pop();
+	}
+
+	private boolean needsResultRowIdentifier() {
+		return preserveQueryRows && !profileCollectionFetches.isEmpty();
 	}
 
 	private boolean canPushPaginationDown(SqmQueryPart<?> sqmQueryPart, QuerySpec sqlQuerySpec) {
@@ -9177,6 +9215,7 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		final String alias;
 		FetchTiming fetchTiming = fetchable.getMappedFetchOptions().getTiming();
 		boolean joined = false;
+		boolean profileFetchApplied = false;
 
 		final Integer maxDepth = getCreationContext().getMaximumFetchDepth();
 		final var fromClauseIndex = getFromClauseIndex();
@@ -9239,8 +9278,10 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 									getCreationContext().getFetchProfile( enabledFetchProfileName );
 							final var profileFetch = enabledFetchProfile.getFetchByRole( fetchableRole );
 							if ( profileFetch != null ) {
+								profileFetchApplied = true;
 								fetchTiming = profileFetch.getTiming();
-								joined = joined || profileFetch.getMethod() == FetchStyle.JOIN;
+								joined = fetchTiming == FetchTiming.IMMEDIATE
+										&& ( joined || profileFetch.getMethod() == FetchStyle.JOIN );
 								if ( profileFetch.getMethod() == FetchStyle.SUBSELECT ) {
 									registerFetchOptions( fetchablePath,
 											FetchOptions.of( null, null, null, FetchMethod.BY_SUBQUERY ) );
@@ -9281,6 +9322,9 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 			}
 
 			if ( joined && fetchable instanceof TableGroupJoinProducer joinProducer ) {
+				final boolean profileCollectionFetch = profileFetchApplied
+						&& fetchable.asAttributeMapping() != null
+						&& fetchable.asAttributeMapping().asPluralAttributeMapping() != null;
 				joinedTableGroup = fromClauseIndex.resolveTableGroup(
 						fetchablePath,
 						np -> {
@@ -9291,7 +9335,7 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 									lhs.findCompatibleJoinedGroup( joinProducer,
 											joinProducer.getDefaultSqlAstJoinType( lhs ) );
 							final var queryPart = getCurrentSqmQueryPart();
-							if ( compatibleTableGroup == null
+							if ( compatibleTableGroup == null || profileCollectionFetch && preserveQueryRows
 									// If the compatible table group is used in the where clause it cannot be reused for fetching
 									|| ( queryPart != null && queryPart.getFirstQuerySpec()
 											.whereClauseContains( compatibleTableGroup.getNavigablePath(), this ) ) ) {
@@ -9327,6 +9371,9 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 							return tableGroup;
 						}
 				);
+				if ( profileCollectionFetch ) {
+					profileCollectionFetches.add( joinedTableGroup );
+				}
 			}
 		}
 

@@ -11,6 +11,7 @@ import org.hibernate.dialect.type.spi.ObjectNullBindingStrategy;
 import org.hibernate.dialect.type.spi.StandardDdlTypes;
 
 import org.hibernate.dialect.array.spi.ArraySupport;
+import org.hibernate.dialect.jdbc.spi.InsertSelectExecution;
 import org.hibernate.dialect.jdbc.spi.JdbcMetadataOverrides;
 import org.hibernate.dialect.jdbc.spi.LobMergeStrategy;
 import org.hibernate.dialect.jdbc.spi.ParameterLimits;
@@ -2659,6 +2660,7 @@ public abstract class Dialect implements ConversionContext, AlterTableSupport,
 	}
 
 	/// Supply schema-export support for comments attached to database objects.
+	/// By default, comments are emitted as ordinary SQL comments in the DDL.
 	///
 	/// This strategy does not control query comments, hints, SQL AST decoration,
 	/// or statement inspection. Return one stable, non-null strategy.
@@ -2667,7 +2669,7 @@ public abstract class Dialect implements ConversionContext, AlterTableSupport,
 	/// @since 8.0
 	@SPI({ IMPLEMENT, SUPPLY })
 	public SchemaCommentSupport getSchemaCommentSupport() {
-		return SchemaCommentSupports.none();
+		return SchemaCommentSupports.sqlComment();
 	}
 
 	/// Supplies the strategy used to extract projected column aliases from JDBC
@@ -2868,6 +2870,14 @@ public abstract class Dialect implements ConversionContext, AlterTableSupport,
 	@SPI({ IMPLEMENT, SUPPLY })
 	public GeneratedValuesSupport getGeneratedValuesSupport() {
 		return GeneratedValuesSupport.STANDARD;
+	}
+
+	/// Whether JDBC can execute an INSERT sourced by a SELECT in the given mode.
+	///
+	/// @since 8.0
+	@SPI({ USE, IMPLEMENT, SUPPLY })
+	public boolean supports(InsertSelectExecution execution) {
+		return true;
 	}
 
 	/// Supply the stable overrides applied to raw JDBC metadata reports.
