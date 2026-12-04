@@ -1,7 +1,7 @@
 :version: 8.1
 
 = {version} Migration Guide
-:toc2:
+:toc: left
 :sectanchors:
 :toclevels: 4
 :docsBase: https://docs.jboss.org/hibernate/orm
@@ -92,6 +92,15 @@ An audit row of an entity is no longer written from the state of an entity insta
 == Changes in Behavior
 
 This section describes changes in behavior that applications should be aware of.
+
+[[size-function-argument]]
+=== Collection-valued arguments to `size()`
+
+The argument of `size()` must be a collection-valued path, such as `parent.children`.
+Hibernate now rejects entity-valued and other single-valued arguments with a semantic error.
+In particular, an alias declared by `join parent.children child` refers to an individual child,
+so `size(child)` is invalid. Use `size(parent.children)` for the collection's cardinality,
+or `count(child)` to count the joined rows after applying the query's restrictions.
 
 [[collection-audit-tables]]
 === Audit tables for element collections and join tables
@@ -207,6 +216,13 @@ The audit row which records the removal of an entity is now a copy of its previo
 It holds the state which the previous changeset left the entity with, even when the instance passed to a stateless session holds different state, or the transaction which removes the entity first updates it.
 It holds the position of the entity in an audited `@OneToMany` list or map, which was previously null.
 With the default audit strategy, no audit row records the removal of an entity which has no audit row, for example, an entity created before it was audited.
+
+[[audit-indexed-element-collection]]
+=== Audit rows of an element collection with an order column or map key
+
+When the value at an existing index of an audited `@ElementCollection` list or array with an `@OrderColumn`, or at an existing key of an audited `@ElementCollection` map, is changed, a single audit row with modification type `MOD` now records the new value.
+Previously, the change was recorded by an audit row with type `DEL` holding the old value and an audit row with type `ADD` holding the new value.
+A query which reads such an audit table directly must expect rows with type `MOD`, and no longer finds the old value in a row written by the changeset which replaced it.
 
 [[on-delete-on-entity-class]]
 === `@OnDelete` on an entity class which is not a `JOINED` subclass

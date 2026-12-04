@@ -17,6 +17,7 @@ public record ConstraintModel(
 		Map<String, List<ForeignKey>> inboundForeignKeysByTable,
 		Map<String, List<ForeignKey>> outboundForeignKeysByTable,
 		java.util.Set<String> tablesWithCyclicForeignKeys,
+		java.util.Set<ForeignKey> foreignKeysOnCycles,
 		java.util.Set<String> selfReferentialTables) implements Serializable {
 
 	/// Get unique constraints for a specific table
@@ -53,7 +54,7 @@ public record ConstraintModel(
 		return foreignKeys == null ? List.of() : foreignKeys;
 	}
 
-	/// Check if a table has cyclic foreign key relationships (bidirectional FKs).
+	/// Check if a table is on a foreign key cycle, that is whether it can reach itself by following foreign keys.
 	/// Useful for determining if DELETE operations need ordinal-based grouping.
 	public boolean hasTableCyclicForeignKeys(String tableName) {
 		if ( tablesWithCyclicForeignKeys.contains( tableName ) ) {
@@ -61,6 +62,11 @@ public record ConstraintModel(
 		}
 
 		return tablesWithCyclicForeignKeys.contains( normalizeTableExpression( tableName ) );
+	}
+
+	/// Whether the target table of the foreign key reaches its key table, so that the foreign key is on a cycle.
+	public boolean isOnCycle(ForeignKey foreignKey) {
+		return foreignKeysOnCycles.contains( foreignKey );
 	}
 
 	public boolean hasSelfReferentialTable(String tableName) {
