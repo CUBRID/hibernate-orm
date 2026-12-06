@@ -13,7 +13,7 @@ import org.hibernate.action.queue.spi.decompose.entity.EntityMutationPlanContrib
 import org.hibernate.action.queue.internal.decompose.entity.HistoryEntityMutationPlanContributor;
 import org.hibernate.metamodel.mapping.AuxiliaryMapping;
 import org.hibernate.metamodel.mapping.PluralAttributeMapping;
-import org.hibernate.metamodel.mapping.internal.MappingModelCreationProcess;
+import org.hibernate.persister.state.spi.AuxiliaryMappingCreationContext;
 import org.hibernate.metamodel.mapping.internal.TemporalMappingImpl;
 import org.hibernate.persister.collection.CollectionPersister;
 import org.hibernate.persister.collection.mutation.DeleteRowsCoordinator;
@@ -37,12 +37,14 @@ import org.hibernate.persister.entity.mutation.InsertCoordinatorHistory;
 import org.hibernate.persister.entity.mutation.MergeCoordinatorHistory;
 import org.hibernate.persister.entity.mutation.UpdateCoordinator;
 import org.hibernate.persister.entity.mutation.UpdateCoordinatorHistory;
+import org.hibernate.persister.state.spi.RowRestrictionCollector;
 import org.hibernate.persister.state.spi.StateManagement;
 import org.hibernate.persister.state.spi.StateManagementGraphIntegration;
 import org.hibernate.persister.state.spi.StateManagementLegacyIntegration;
 
 import static org.hibernate.boot.model.internal.TemporalHelper.ROW_END;
 import static org.hibernate.boot.model.internal.TemporalHelper.ROW_START;
+import static org.hibernate.internal.util.NullnessUtil.castNonNull;
 import static org.hibernate.metamodel.mapping.internal.MappingModelCreationHelper.getTableIdentifierExpression;
 import static org.hibernate.persister.state.internal.AbstractStateManagement.isInsertAllowed;
 import static org.hibernate.persister.state.internal.AbstractStateManagement.isUpdatePossible;
@@ -84,6 +86,17 @@ public final class HistoryStateManagement implements StateManagement, StateManag
 	@Override
 	public StateManagementLegacyIntegration getLegacyIntegration() {
 		return this;
+	}
+
+	@Override
+	public void contributeRowRestrictions(
+			@Nonnull EntityPersister persister,
+			@Nonnull RowRestrictionCollector restrictions) {
+		// the open revision of an instance is the row of the history table whose period of validity has not ended
+		restrictions.addAuxiliaryNullRestriction(
+				persister.getIdentifierTableMapping().getTableName(),
+				castNonNull( persister.getTemporalMapping() ).getEndingColumnMapping()
+		);
 	}
 
 
@@ -197,7 +210,7 @@ public final class HistoryStateManagement implements StateManagement, StateManag
 	public AuxiliaryMapping createAuxiliaryMapping(
 			@Nonnull EntityPersister persister,
 			@Nonnull RootClass rootClass,
-			@Nonnull MappingModelCreationProcess creationProcess) {
+			@Nonnull AuxiliaryMappingCreationContext creationProcess) {
 		final var temporalTable = rootClass.getAuxiliaryTable();
 		final var entityPersister = (AbstractEntityPersister) persister;
 		final String tableName = temporalTable == null
@@ -215,7 +228,7 @@ public final class HistoryStateManagement implements StateManagement, StateManag
 	public AuxiliaryMapping createAuxiliaryMapping(
 			@Nonnull PluralAttributeMapping pluralAttributeMapping,
 			@Nonnull Collection bootDescriptor,
-			@Nonnull MappingModelCreationProcess creationProcess) {
+			@Nonnull AuxiliaryMappingCreationContext creationProcess) {
 		final var temporalTable = bootDescriptor.getAuxiliaryTable();
 		String tableName = temporalTable == null
 				? pluralAttributeMapping.getSeparateCollectionTable()

@@ -24,7 +24,7 @@ import org.hibernate.metamodel.mapping.JdbcMapping;
 import org.hibernate.metamodel.mapping.PluralAttributeMapping;
 import org.hibernate.metamodel.mapping.SelectableMapping;
 import org.hibernate.metamodel.mapping.internal.AuditMappingImpl;
-import org.hibernate.metamodel.mapping.internal.MappingModelCreationProcess;
+import org.hibernate.persister.state.spi.AuxiliaryMappingCreationContext;
 import org.hibernate.metamodel.mapping.internal.SelectableMappingImpl;
 import org.hibernate.persister.collection.CollectionPersister;
 import org.hibernate.persister.collection.mutation.DeleteRowsCoordinator;
@@ -45,6 +45,7 @@ import org.hibernate.persister.entity.mutation.InsertCoordinatorAudit;
 import org.hibernate.persister.entity.mutation.MergeCoordinatorAudit;
 import org.hibernate.persister.entity.mutation.UpdateCoordinator;
 import org.hibernate.persister.entity.mutation.UpdateCoordinatorAudit;
+import org.hibernate.persister.state.spi.RowRestrictionCollector;
 import org.hibernate.persister.state.spi.StateManagement;
 import org.hibernate.persister.state.spi.StateManagementGraphIntegration;
 import org.hibernate.persister.state.spi.StateManagementLegacyIntegration;
@@ -55,6 +56,7 @@ import jakarta.annotation.Nullable;
 import static org.hibernate.boot.model.internal.AuditHelper.MODIFICATION_TYPE;
 import static org.hibernate.boot.model.internal.AuditHelper.INVALIDATING_CHANGESET_ID;
 import static org.hibernate.boot.model.internal.AuditHelper.CHANGESET_ID;
+import static org.hibernate.internal.util.NullnessUtil.castNonNull;
 import static org.hibernate.metamodel.mapping.internal.MappingModelCreationHelper.getTableIdentifierExpression;
 import static org.hibernate.persister.state.internal.AbstractStateManagement.resolveMutationTarget;
 
@@ -92,6 +94,23 @@ public class AuditStateManagement implements StateManagement, StateManagementLeg
 	@Override
 	public StateManagementLegacyIntegration getLegacyIntegration() {
 		return this;
+	}
+
+	@Override
+	public void contributeRowRestrictions(
+			@Nonnull EntityPersister persister,
+			@Nonnull RowRestrictionCollector restrictions) {
+		final var auditMapping = castNonNull( persister.getAuditMapping() );
+		for ( var table : persister.getTableMappings() ) {
+			if ( !table.isInverse() ) {
+				final String tableName = table.getTableName();
+				final var invalidatingMapping = auditMapping.getInvalidatingChangesetIdMapping( tableName );
+				if ( invalidatingMapping != null ) {
+					// the latest audit row of an instance is the row which is not yet invalidated
+					restrictions.addAuxiliaryNullRestriction( tableName, invalidatingMapping );
+				}
+			}
+		}
 	}
 
 	@Nonnull
@@ -184,7 +203,7 @@ public class AuditStateManagement implements StateManagement, StateManagementLeg
 	public AuditMapping createAuxiliaryMapping(
 			@Nonnull EntityPersister persister,
 			@Nonnull RootClass rootClass,
-			@Nonnull MappingModelCreationProcess creationProcess) {
+			@Nonnull AuxiliaryMappingCreationContext creationProcess) {
 		final var aep = (AbstractEntityPersister) persister;
 		final var tableAuditInfoMap = buildTableAuditInfoMap( rootClass, aep, creationProcess );
 		return new AuditMappingImpl( tableAuditInfoMap, persister, creationProcess );
@@ -194,7 +213,7 @@ public class AuditStateManagement implements StateManagement, StateManagementLeg
 	private static Map<String, AuditMappingImpl.TableAuditInfo> buildTableAuditInfoMap(
 			@Nonnull RootClass rootClass,
 			@Nonnull AbstractEntityPersister persister,
-			@Nonnull MappingModelCreationProcess creationProcess) {
+			@Nonnull AuxiliaryMappingCreationContext creationProcess) {
 		final var creationContext = creationProcess.getCreationContext();
 		final var typeConfiguration = creationContext.getTypeConfiguration();
 		final var csIdJdbcMapping = ((BasicValue) rootClass.getAuxiliaryColumn( CHANGESET_ID ).getValue())
@@ -280,7 +299,7 @@ public class AuditStateManagement implements StateManagement, StateManagementLeg
 			@Nonnull Map<String, AuditMappingImpl.TableAuditInfo> map,
 			@Nonnull PersistentClass bootClass,
 			@Nonnull List<String> extraColumns,
-			@Nonnull MappingModelCreationProcess creationProcess) {
+			@Nonnull AuxiliaryMappingCreationContext creationProcess) {
 		assert !bootClass.getSubclasses().isEmpty();
 		final var unionPersister = (UnionSubclassEntityPersister)
 				creationProcess.getEntityPersister( bootClass.getEntityName() );
@@ -310,7 +329,7 @@ public class AuditStateManagement implements StateManagement, StateManagementLeg
 			@Nonnull AbstractEntityPersister persister,
 			@Nonnull JdbcMapping csIdJdbcMapping,
 			@Nonnull JdbcMapping modTypeJdbcMapping,
-			@Nonnull MappingModelCreationProcess creationProcess) {
+			@Nonnull AuxiliaryMappingCreationContext creationProcess) {
 		final String originalTableName = persister.determineTableName( originalTable );
 		final String auditTableName = persister.determineTableName( auditTable );
 		// An audit row copies each column which its table shares with the table holding current data.
@@ -336,7 +355,7 @@ public class AuditStateManagement implements StateManagement, StateManagementLeg
 			@Nonnull JdbcMapping csIdJdbcMapping,
 			@Nonnull JdbcMapping modTypeJdbcMapping,
 			List<String> copiedColumns,
-			@Nonnull MappingModelCreationProcess creationProcess) {
+			@Nonnull AuxiliaryMappingCreationContext creationProcess) {
 		return new AuditMappingImpl.TableAuditInfo(
 				auditTableName,
 				toSelectableMapping(
@@ -365,7 +384,7 @@ public class AuditStateManagement implements StateManagement, StateManagementLeg
 			@Nonnull String tableName,
 			@Nullable Column column,
 			@Nonnull JdbcMapping jdbcMapping,
-			@Nonnull MappingModelCreationProcess creationProcess) {
+			@Nonnull AuxiliaryMappingCreationContext creationProcess) {
 		if ( column == null ) {
 			return null;
 		}
@@ -396,7 +415,7 @@ public class AuditStateManagement implements StateManagement, StateManagementLeg
 	public AuditMapping createAuxiliaryMapping(
 			@Nonnull PluralAttributeMapping pluralAttributeMapping,
 			@Nonnull Collection bootDescriptor,
-			@Nonnull MappingModelCreationProcess creationProcess) {
+			@Nonnull AuxiliaryMappingCreationContext creationProcess) {
 		final var auditTable = bootDescriptor.getAuxiliaryTable();
 		if ( auditTable == null ) {
 			// No audit table for this collection (e.g. @OneToMany @JoinColumn --

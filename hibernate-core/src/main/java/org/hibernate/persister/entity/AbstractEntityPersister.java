@@ -170,6 +170,7 @@ import org.hibernate.action.queue.internal.decompose.entity.DeleteDecomposer;
 import org.hibernate.persister.entity.mutation.EntityTableMapping;
 import org.hibernate.persister.entity.mutation.EntityTableMappingImpl;
 import org.hibernate.persister.entity.mutation.InsertCoordinator;
+import org.hibernate.persister.entity.mutation.RowLocator;
 import org.hibernate.action.queue.internal.decompose.entity.InsertDecomposer;
 import org.hibernate.persister.entity.mutation.UpdateCoordinator;
 import org.hibernate.action.queue.internal.decompose.entity.UpdateDecomposer;
@@ -240,6 +241,7 @@ import org.hibernate.type.MappingContext;
 import org.hibernate.type.Type;
 import org.hibernate.type.descriptor.java.JavaType;
 import org.hibernate.type.spi.TypeConfiguration;
+import org.hibernate.persister.state.spi.AuxiliaryMappingCreationContext;
 
 import java.io.Serializable;
 import java.sql.SQLException;
@@ -413,6 +415,8 @@ public abstract class AbstractEntityPersister
 	private final FetchStyle[] subclassPropertyFetchStyleClosure;
 
 	private final StateManagement stateManagement;
+	@SuppressWarnings("NullAway.Init") // Initialized by postInstantiate().
+	private RowLocator rowLocator;
 
 	@SuppressWarnings("NullAway.Init") // Initialized during mapping model creation.
 	private Map<String, SingleIdArrayLoadPlan> lazyLoadPlanByFetchGroup;
@@ -2511,6 +2515,8 @@ public abstract class AbstractEntityPersister
 		}
 		findTableMapping( tableName, 0 ).getKeyMapping().forEachKeyColumn(
 				(index, column) -> select.addRestriction( column.getColumnName() ) );
+		// the current row, when the table holds other rows of the instance
+		getRowLocator().applyNullRestrictions( tableName, select::addColumnIsNullRestriction );
 		return select.setCurrentRead( true ).toStatementString();
 	}
 
@@ -3899,6 +3905,9 @@ public abstract class AbstractEntityPersister
 		tableMappings = buildTableMappings( bootEntityDescriptor );
 		filteredAssociationMapping = FilteredAssociationMapping.create( this );
 		tenantIdMapping = TenantIdMappingImpl.create( this );
+		// the coordinators, delegates, and loaders built from here on locate rows by it
+		rowLocator = RowLocator.create( this,
+				restrictions -> stateManagement.contributeRowRestrictions( this, restrictions ) );
 
 		final List<AttributeMapping> insertGeneratedAttributes =
 				hasInsertGeneratedProperties()
@@ -5816,7 +5825,7 @@ public abstract class AbstractEntityPersister
 	@Internal
 	public Map<String, String> auxiliaryTableExpressions(
 			@Nonnull RootClass rootClass, @Nonnull List<String> extraColumns,
-			@Nonnull MappingModelCreationProcess creationProcess) {
+			@Nonnull AuxiliaryMappingCreationContext creationProcess) {
 		return Map.of();
 	}
 
@@ -7419,6 +7428,12 @@ public abstract class AbstractEntityPersister
 	@Override
 	public boolean hasPartitionedSelectionMapping() {
 		return hasPartitionedSelectionMapping;
+	}
+
+	@Nonnull
+	@Override
+	public RowLocator getRowLocator() {
+		return rowLocator;
 	}
 
 	@Override

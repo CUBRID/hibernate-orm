@@ -1,8 +1,10 @@
 package org.hibernate.engine.spi;
 
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -13,7 +15,9 @@ import jakarta.persistence.FetchType;
 import org.hibernate.FetchMethod;
 import org.hibernate.Filter;
 import org.hibernate.Internal;
+import org.hibernate.Session;
 import org.hibernate.SessionCreationOption;
+import org.hibernate.StatelessSession;
 import org.hibernate.UnknownProfileException;
 import org.hibernate.audit.AuditLog;
 import org.hibernate.graph.GraphSemantic;
@@ -31,6 +35,7 @@ import jakarta.annotation.Nullable;
 
 import static java.util.Collections.emptyMap;
 import static java.util.Collections.emptySet;
+import static java.util.Collections.unmodifiableList;
 import static java.util.Collections.unmodifiableSet;
 import static org.hibernate.engine.FetchStyle.SUBSELECT;
 import static org.hibernate.graph.spi.GraphHelper.appliesTo;
@@ -72,6 +77,9 @@ public class LoadQueryInfluencers implements Serializable {
 	private final EffectiveEntityGraph effectiveEntityGraph;
 
 	@Nullable
+	private List<Object> customOptions;
+
+	@Nullable
 	private Boolean readOnly;
 	@Nullable
 	private Object temporalIdentifier;
@@ -83,6 +91,7 @@ public class LoadQueryInfluencers implements Serializable {
 		batchSize = sessionFactory.getSessionFactoryOptions().getDefaultBatchFetchSize();
 		subselectFetchEnabled = sessionFactory.getSessionFactoryOptions().isSubselectFetchEnabled();
 		effectiveEntityGraph = new EffectiveEntityGraph();
+		customOptions = null;
 	}
 
 	public LoadQueryInfluencers(
@@ -94,6 +103,10 @@ public class LoadQueryInfluencers implements Serializable {
 		effectiveEntityGraph = new EffectiveEntityGraph();
 		temporalIdentifier = options.getTemporalIdentifier();
 		allChangesetsSession = temporalIdentifier == AuditLog.ALL_CHANGESETS;
+
+		final var customOptions = options.getCustomOptions();
+		this.customOptions = customOptions.isEmpty() ? null : new ArrayList<>( customOptions );
+
 		for ( var filterDefinition : sessionFactory.getAutoEnabledFilters() ) {
 			final var filter = new FilterImpl( filterDefinition );
 			if ( enabledFilters == null ) {
@@ -126,6 +139,57 @@ public class LoadQueryInfluencers implements Serializable {
 	@Nullable
 	public Object getTemporalIdentifier() {
 		return temporalIdentifier;
+	}
+
+	/**
+	 * The custom option of the given type which was specified when the session
+	 * was created or added later via {@link Session#addOption},
+	 * or {@link StatelessSession#addOption}, but which is not
+	 * interpreted by Hibernate itself, or
+	 * {@code null} if there is no such option. Such options may be used to
+	 * pass information to extensions, for example, to a custom
+	 * {@linkplain org.hibernate.persister.state.spi.StateManagement state
+	 * management strategy}.
+	 *
+	 * @param type The type of the option
+	 *
+	 * @since 8.0
+	 */
+	@Nullable
+	public <T> T getCustomOption(@Nonnull Class<T> type) {
+		if ( customOptions != null ) {
+			for ( var option : customOptions ) {
+				if ( type.isInstance( option ) ) {
+					return type.cast( option );
+				}
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Add a custom option, replacing any existing option of the same concrete type.
+	 *
+	 * @see #getCustomOption(Class)
+	 * @since 8.1
+	 */
+	public void addCustomOption(@Nonnull Object option) {
+		if ( customOptions == null ) {
+			customOptions = new ArrayList<>();
+		}
+		customOptions.removeIf( existing -> existing.getClass() == option.getClass() );
+		customOptions.add( option );
+	}
+
+	/**
+	 * An unmodifiable view of the custom options of this session.
+	 *
+	 * @see #getCustomOption(Class)
+	 * @since 8.1
+	 */
+	@Nonnull
+	public List<Object> getCustomOptions() {
+		return customOptions == null ? List.of() : unmodifiableList( customOptions );
 	}
 
 	/**
