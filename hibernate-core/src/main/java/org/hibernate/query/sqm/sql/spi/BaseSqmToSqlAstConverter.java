@@ -16,6 +16,7 @@ import org.hibernate.dialect.HSQLDialect;
 import org.hibernate.dialect.function.TimestampaddFunction;
 import org.hibernate.dialect.function.TimestampdiffFunction;
 import org.hibernate.dialect.function.spi.WindowFunctionSupport;
+import org.hibernate.dialect.sql.ast.spi.SetOperationSupport;
 import org.hibernate.engine.FetchStyle;
 import org.hibernate.engine.FetchTiming;
 import org.hibernate.engine.spi.FetchOptions;
@@ -413,6 +414,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -454,6 +456,8 @@ import static org.hibernate.query.sqm.internal.SqmMappingModelHelper.resolveMapp
 import static org.hibernate.query.sqm.internal.SqmUtil.canUseForeignKey;
 import static org.hibernate.query.sqm.internal.SqmUtil.hasRestrictedTarget;
 import static org.hibernate.query.sqm.internal.SqmUtil.isFkOptimizationAllowed;
+import static org.hibernate.query.sqm.sql.internal.CollectionFetchPaginationQueryTransformer.canNumberQueryRows;
+import static org.hibernate.query.sqm.sql.internal.CollectionFetchPaginationQueryTransformer.isBag;
 import static org.hibernate.query.sqm.sql.spi.AggregateColumnAssignmentHandler.forEntityDescriptor;
 import static org.hibernate.sql.ast.internal.TableGroupJoinHelper.determineJoinForPredicateApply;
 import static org.hibernate.sql.ast.spi.query.SqlAstTreeHelper.combinePredicates;
@@ -513,6 +517,13 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 	private boolean containsCollectionFetches;
 	private final Set<TableGroup> profileCollectionFetches = new HashSet<>();
 	private final boolean preserveQueryRows;
+	private final boolean rootIdentifiesQueryRows;
+	/**
+	 * Whether an entity graph or fetch profile fetches a collection which the
+	 * query also joins, through a join of its own. Every row of the query then
+	 * occurs once for each element of the collection.
+	 */
+	private boolean fetchesJoinedCollection;
 	private boolean trackSelectionsForGroup;
 	private SyntheticTableGroupDescriptor syntheticTableGroupDescriptor;
 
@@ -542,6 +553,9 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 	private final Stack<Clause> currentClauseStack = new StandardStack<>();
 	private final Stack<Supplier<MappingModelExpressible<?>>> inferrableTypeAccessStack = new StandardStack<>();
 	private final Stack<List<QueryTransformer>> queryTransformers = new StandardStack<>();
+	// The root query group whose pagination moves into a derived table over its operands
+	@Nullable
+	private QueryGroup collectionFetchPaginationQueryGroup;
 	private boolean inTypeInference;
 	private boolean inImpliedResultTypeInference;
 	private boolean inNestedContext;
@@ -569,6 +583,12 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 
 		if ( statement instanceof SqmSelectStatement<?> selectStatement ) {
 			preserveQueryRows = shouldPreserveQueryRows( selectStatement, request );
+			// A root which occurs once already identifies its result, so the rows which
+			// a collection of the root introduces are merged without numbering them. A
+			// scrollable result has only the numbering to tell where a result ends.
+			rootIdentifiesQueryRows = preserveQueryRows
+					&& !request.queryOptions().isScrollExecution()
+					&& selectStatement.producesOneResultPerRoot();
 			// NOTE: note the difference here between `JpaSelection#getSelectionItems`
 			//		and `SqmSelectClause#getSelections`.
 			//
@@ -599,6 +619,7 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		else {
 			this.domainResults = null;
 			preserveQueryRows = false;
+			rootIdentifiesQueryRows = false;
 			this.entityGraphTraversalState = null;
 		}
 
@@ -618,6 +639,9 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 
 	private boolean shouldPreserveQueryRows(
 			SqmSelectStatement<?> selectStatement, SqmTranslationRequest<?> request) {
+		if ( !request.loadQueryInfluencers().hasEnabledFetchProfiles() ) {
+			return false;
+		}
 		final var selections = selectStatement.getQueryPart().getFirstQuerySpec().getSelectClause().getSelections();
 		final var selectedType = selections.size() == 1
 				? selections.get( 0 ).getSelectableNode().getJavaTypeIfKnown()
@@ -625,9 +649,7 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		final var resultType = request.resultType();
 		// Explicit collection fetches retain their existing result and pagination semantics.
 		return !selectStatement.containsCollectionFetches()
-				&& ( getDialect().getWindowFunctionSupport().supports( WindowFunctionSupport.Feature.WINDOW_FUNCTIONS )
-						|| creationContext.getSessionFactory().getQueryEngine().getSqmFunctionRegistry()
-								.findFunctionDescriptor( "rownum" ) != null )
+				&& canNumberQueryRows( creationContext.getSessionFactory() )
 				&& ( selectedType == null || creationContext.getMappingMetamodel().findEntityDescriptor( selectedType ) == null
 						|| request.queryOptions().getTupleTransformer() != null
 						|| resultType != null && resultType != Object.class
@@ -1587,7 +1609,7 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		final var newCteContainer = visitCteContainer( statement ); // sets the current cteContainer
 		final var oldSqmStatement = currentSqmStatement;
 		currentSqmStatement = statement;
-		final var queryPart = visitQueryPart( statement.getQueryPart() );
+		final var queryPart = paginateCollectionFetches( visitQueryPart( statement.getQueryPart() ) );
 		try {
 			return new SelectStatement( newCteContainer, queryPart,
 					queryPart.isRoot() ? domainResults : emptyList() );
@@ -1971,6 +1993,10 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 			);
 
 			visitOrderByOffsetAndFetch( queryGroup, group );
+			final boolean paginateInDerivedTable = canPushPaginationDown( queryGroup, group );
+			if ( paginateInDerivedTable ) {
+				applyPushedDownOffsetAndFetch( queryGroup, group );
+			}
 
 			trackSelectionsForGroup = false;
 			trackedFetchSelectionsForGroup = originalTrackedFetchSelectionsForGroup;
@@ -1978,6 +2004,11 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 				newQueryParts.add( visitQueryPart( queryParts.get( i ) ) );
 			}
 
+			if ( paginateInDerivedTable ) {
+				// The fetch joins can only be moved out of the
+				// operands once every one of them has been built
+				collectionFetchPaginationQueryGroup = group;
+			}
 			return group;
 		}
 		finally {
@@ -2174,13 +2205,9 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		}
 
 		if ( sqlQueryPart.isRoot() && sqlQueryPart == sqlQueryPart.getFirstQuerySpec()
-				&& needsResultRowIdentifier() ) {
+				&& needsResultRowIdentifier( sqlQueryPart.getFirstQuerySpec() ) ) {
 			if ( canPushPaginationDown( sqmQueryPart, sqlQueryPart.getFirstQuerySpec() ) ) {
-				applyOffsetAndFetch( sqmQueryPart, sqlQueryPart );
-				if ( sqlQueryPart.getOffsetClauseExpression() == null
-						&& sqlQueryPart.getFetchClauseExpression() == null ) {
-					applyQueryOptionsOffsetAndFetch( sqlQueryPart );
-				}
+				applyPushedDownOffsetAndFetch( sqmQueryPart, sqlQueryPart );
 			}
 			registerQueryTransformer( new CollectionFetchPaginationQueryTransformer(
 					queryOptions.isScrollExecution(), profileCollectionFetches ) );
@@ -2190,23 +2217,81 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 			// can apply the requested slice in memory instead.
 		}
 		else if ( !containsCollectionFetches || !currentClauseStack.isEmpty() ) {
-			applyOffsetAndFetch( sqmQueryPart, sqlQueryPart );
+			if ( sqlQueryPart.isRoot() && currentClauseStack.isEmpty() && isQueryOptionsLimitHidden()
+					&& getDialect().getSubquerySupport().supports( OFFSET ) ) {
+				// The caller expected a derived table to apply the limit, but nothing
+				// fetches a collection after all, so the limit applies to the query itself.
+				// On a dialect with no such derived table, the caller paginates in memory.
+				applyQueryOptionsOffsetAndFetch( sqlQueryPart );
+			}
+			else {
+				applyOffsetAndFetch( sqmQueryPart, sqlQueryPart );
+			}
 		}
 		else if ( sqlQueryPart instanceof QuerySpec sqlQuerySpec
 				&& canPushPaginationDown( sqmQueryPart, sqlQuerySpec ) ) {
 			// Push the offset/fetch into a derived table over the root entity, leaving
 			// the plural fetch joins on an outer query. See CollectionFetchPaginationQueryTransformer.
-			applyOffsetAndFetch( sqmQueryPart, sqlQueryPart );
-			if ( sqlQueryPart.getOffsetClauseExpression() == null
-					&& sqlQueryPart.getFetchClauseExpression() == null ) {
-				applyQueryOptionsOffsetAndFetch( sqlQueryPart );
-			}
+			applyPushedDownOffsetAndFetch( sqmQueryPart, sqlQueryPart );
 			registerQueryTransformer(
-					new CollectionFetchPaginationQueryTransformer( queryOptions.isScrollExecution() )
+					new CollectionFetchPaginationQueryTransformer(
+							queryOptions.isScrollExecution(),
+							// A collection which the query joins is fetched once for each
+							// row of that join, so that only the rows of one result of the
+							// query may contribute its elements
+							fetchesJoinedCollection && sqlQuerySpec.isRoot()
+									&& canNumberQueryRows( creationContext.getSessionFactory() )
+					)
 			);
 		}
 		// else: strip the root offset/fetch (the in-memory fallback in
-		// SelectionQueryImpl slices the parent list after execution).
+		// SelectionQueryImpl slices the parent list after execution),
+		// unless this is a query group, see visitQueryGroup()
+	}
+
+	/**
+	 * Whether the caller hid the limit of the query options from the SQL translator,
+	 * since the limit must apply to the root entities of a query which fetches
+	 * collections, and never to its joined rows.
+	 */
+	private boolean isQueryOptionsLimitHidden() {
+		return queryOptions.getLimit().isEmpty()
+			&& !queryOptions.peekOriginalLimit().isEmpty();
+	}
+
+	/**
+	 * Apply the offset and fetch which a derived table over the root entity is
+	 * limited by. As in the SQL translator, a limit set via the query options
+	 * replaces both the offset and the fetch clause of the root query.
+	 */
+	private void applyPushedDownOffsetAndFetch(
+			@Nonnull SqmQueryPart<?> sqmQueryPart,
+			@Nonnull QueryPart sqlQueryPart) {
+		final var limit = queryOptions.peekOriginalLimit();
+		if ( sqlQueryPart.isRoot() && limit != null && !limit.isEmpty() ) {
+			applyQueryOptionsOffsetAndFetch( sqlQueryPart );
+		}
+		else {
+			applyOffsetAndFetch( sqmQueryPart, sqlQueryPart );
+		}
+	}
+
+	/**
+	 * Move the pagination of a set operation whose operands fetch collections
+	 * into a derived table over its operands. See
+	 * {@link CollectionFetchPaginationQueryTransformer#transform(QueryGroup, SqmToSqlAstConverter)}.
+	 */
+	@Nonnull
+	private QueryPart paginateCollectionFetches(@Nonnull QueryPart queryPart) {
+		final var queryGroup = collectionFetchPaginationQueryGroup;
+		if ( queryGroup != null && queryGroup == queryPart ) {
+			collectionFetchPaginationQueryGroup = null;
+			return new CollectionFetchPaginationQueryTransformer( queryOptions.isScrollExecution() )
+					.transform( queryGroup, this );
+		}
+		else {
+			return queryPart;
+		}
 	}
 
 	private void applyOffsetAndFetch(SqmQueryPart<?> sqmQueryPart, QueryPart sqlQueryPart) {
@@ -2228,52 +2313,237 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		inferrableTypeAccessStack.pop();
 	}
 
-	private boolean needsResultRowIdentifier() {
-		return preserveQueryRows && !profileCollectionFetches.isEmpty();
+	private boolean needsResultRowIdentifier(@Nonnull QuerySpec sqlQuerySpec) {
+		return preserveQueryRows
+			&& !profileCollectionFetches.isEmpty()
+			&& !( rootIdentifiesQueryRows && isEveryProfileCollectionFetchedOnRoot( sqlQuerySpec ) );
+	}
+
+	/**
+	 * Whether every collection fetched by a fetch profile belongs to the root of
+	 * the given query. A collection of an associated entity is shared by every
+	 * root with that entity, and then only the rows of one result of the query
+	 * may contribute its elements, which requires that the rows are numbered.
+	 */
+	private boolean isEveryProfileCollectionFetchedOnRoot(@Nonnull QuerySpec sqlQuerySpec) {
+		final var roots = sqlQuerySpec.getFromClause().getRoots();
+		if ( roots.size() != 1 ) {
+			return false;
+		}
+		final var rootPath = roots.get( 0 ).getNavigablePath();
+		final var fromClauseIndex = getFromClauseIndex();
+		for ( var collectionTableGroup : profileCollectionFetches ) {
+			var ownerPath = collectionTableGroup.getNavigablePath().getParent();
+			while ( ownerPath != null && !ownerPath.equals( rootPath ) ) {
+				// An embeddable belongs to the entity which holds it
+				final var ownerTableGroup = fromClauseIndex.findTableGroup( ownerPath );
+				if ( ownerTableGroup == null || !ownerTableGroup.isVirtual() ) {
+					return false;
+				}
+				ownerPath = ownerPath.getParent();
+			}
+			if ( ownerPath == null ) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private boolean canPushPaginationDown(SqmQueryPart<?> sqmQueryPart, QuerySpec sqlQuerySpec) {
+		// Every root must be an entity (so the rewrite knows how to project its
+		// primary-table columns). At least one root must contribute a plural
+		// fetched join, otherwise the limit semantics are unaffected and the
+		// rewrite is pointless. Secondary tables and joined-inheritance subtype
+		// tables come along inside the inner derived table; their columns get
+		// absorbed into the column-list and outer references rewritten.
+		return hasPluralFetchOnSomeRoot( sqlQuerySpec.getFromClause() )
+			&& isPaginatedInDerivedTable( sqmQueryPart, sqlQuerySpec.isRoot() );
+	}
+
+	/**
+	 * Whether the pagination of the given query is applied in a derived table
+	 * over its roots, if the query turns out to fetch a collection.
+	 */
+	private boolean isPaginatedInDerivedTable(@Nonnull SqmQueryPart<?> sqmQueryPart, boolean root) {
 		if ( queryOptions.isLimitInMemoryEnabled() == TRUE ) {
 			return false;
 		}
 		else if ( !getDialect().getSubquerySupport().supports( OFFSET ) ) {
 			return false;
 		}
+		else if ( isPercentFetch( sqmQueryPart ) && !canRenderPercentFetchInSubquery() ) {
+			// "fetch first N percent rows" pushed into the inner derived table
+			// requires either native PERCENT support in a subquery (e.g. H2,
+			// Oracle, SQL Server) or window-function-based emulation
+			// (PostgreSQL/MySQL/etc. wrap the inner with row_number+count).
+			// Dialects with neither (HSQLDB) bail back to the in-memory
+			// fallback rather than emit unsupported SQL.
+			return false;
+		}
+		else if ( ordersByPluralFetchBeforeOwner( (SqmQuerySpec<?>) sqmQueryPart ) ) {
+			// When a query orders by a collection element before the owner,
+			// pushing the owner table into a paginated subquery is not safe,
+			// because the pagination ordering depends on the collection element.
+			// This is arguably silly, but let's play safe here and disable the transformation in this case.
+			return false;
+		}
+		else if ( sqmQueryPart.getFetchExpression() != null
+				|| sqmQueryPart.getOffsetExpression() != null ) {
+			return true;
+		}
+		else if ( root ) {
+			final var limit = queryOptions.peekOriginalLimit();
+			return limit != null && !limit.isEmpty();
+		}
 		else {
-			// Every root must be an entity (so the rewrite knows how to project its
-			// primary-table columns). At least one root must contribute a plural
-			// fetched join, otherwise the limit semantics are unaffected and the
-			// rewrite is pointless. Secondary tables and joined-inheritance subtype
-			// tables come along inside the inner derived table; their columns get
-			// absorbed into the column-list and outer references rewritten.
-			if ( !hasPluralFetchOnSomeRoot( sqlQuerySpec.getFromClause() ) ) {
+			// The limit of the query options applies to the results of the
+			// whole query, and never to an operand of a set operation.
+			return false;
+		}
+	}
+
+	/**
+	 * Whether a collection fetched by an entity graph or fetch profile needs a
+	 * join of its own, even though the given query already joins the collection.
+	 * The join of the query determines which rows the query has, and so it stays
+	 * in the derived table which paginates those rows, whereas a join which
+	 * fetches the collection must be applied to the rows of the page. The rows
+	 * of the derived table are then numbered, since the query has a row for each
+	 * element of the collection, and every one of them would fetch it again.
+	 * Without any way to number the rows, a bag would hold each element once for
+	 * each row, and so the join of the query fetches it, and the caller paginates
+	 * the query in memory.
+	 */
+	private boolean isCollectionFetchedOutsidePagination(
+			@Nonnull TableGroupJoinProducer joinProducer,
+			@Nullable SqmQueryPart<?> sqmQueryPart) {
+		return joinProducer instanceof PluralAttributeMapping pluralAttributeMapping
+			&& sqmQueryPart instanceof SqmQuerySpec<?>
+			&& statement instanceof SqmSelectStatement<?> selectStatement
+			&& selectStatement.getQueryPart() == sqmQueryPart
+			&& isPaginatedInDerivedTable( sqmQueryPart, true )
+			&& ( canNumberQueryRows( creationContext.getSessionFactory() )
+					|| !isBag( pluralAttributeMapping.getMappedType().getCollectionSemantics()
+							.getCollectionClassification() ) );
+	}
+
+	private boolean canPushPaginationDown(
+			@Nonnull SqmQueryGroup<?> sqmQueryGroup,
+			@Nonnull QueryGroup sqlQueryGroup) {
+		if ( !sqlQueryGroup.isRoot()
+				|| !containsCollectionFetches
+				|| !currentClauseStack.isEmpty()
+				|| queryOptions.isLimitInMemoryEnabled() == TRUE
+				|| !getDialect().getSubquerySupport().supports( OFFSET ) ) {
+			return false;
+		}
+		else if ( !canPaginateInDerivedTable( sqmQueryGroup, getDialect() )
+				|| !hasPluralFetchOnSomeRoot( sqlQueryGroup.getFirstQuerySpec().getFromClause() ) ) {
+			return false;
+		}
+		else if ( isPercentFetch( sqmQueryGroup ) && !canRenderPercentFetchInSubquery() ) {
+			return false;
+		}
+		else if ( sqmQueryGroup.getFetchExpression() != null
+				|| sqmQueryGroup.getOffsetExpression() != null ) {
+			return true;
+		}
+		else {
+			final var limit = queryOptions.peekOriginalLimit();
+			return limit != null && !limit.isEmpty();
+		}
+	}
+
+	/**
+	 * Whether the pagination of a set operation whose operands fetch collections
+	 * can be pushed into a derived table over the set operation of the rows of the
+	 * root entity. That requires that every operand is a query without ordering or
+	 * pagination of its own, which selects just its root, the same entity in every
+	 * operand, and that the dialect allows a set operation in a subquery. The join
+	 * fetches of the operands always agree, but for the types of the joins, which
+	 * may only differ for a join which itself fetches a collection.
+	 */
+	public static boolean canPaginateInDerivedTable(@Nonnull SqmQueryGroup<?> queryGroup, @Nonnull Dialect dialect) {
+		return dialect.getSetOperationSupport().supports( SetOperationSupport.Capability.UNION_IN_SUBQUERY )
+			&& canPaginateInDerivedTable( queryGroup, queryGroup.getFirstQuerySpec() );
+	}
+
+	private static boolean canPaginateInDerivedTable(
+			@Nonnull SqmQueryGroup<?> queryGroup,
+			@Nonnull SqmQuerySpec<?> firstQuerySpec) {
+		for ( var queryPart : queryGroup.getQueryParts() ) {
+			if ( queryPart.getOffsetExpression() != null
+					|| queryPart.getFetchExpression() != null
+					|| !queryPart.getSortSpecifications().isEmpty() ) {
 				return false;
 			}
-			else if ( isPercentFetch( sqmQueryPart ) && !canRenderPercentFetchInSubquery() ) {
-				// "fetch first N percent rows" pushed into the inner derived table
-				// requires either native PERCENT support in a subquery (e.g. H2,
-				// Oracle, SQL Server) or window-function-based emulation
-				// (PostgreSQL/MySQL/etc. wrap the inner with row_number+count).
-				// Dialects with neither (HSQLDB) bail back to the in-memory
-				// fallback rather than emit unsupported SQL.
-				return false;
-			}
-			else if ( ordersByPluralFetchBeforeOwner( (SqmQuerySpec<?>) sqmQueryPart ) ) {
-				// When a query orders by a collection element before the owner,
-				// pushing the owner table into a paginated subquery is not safe,
-				// because the pagination ordering depends on the collection element.
-				// This is arguably silly, but let's play safe here and disable the transformation in this case.
-				return false;
-			}
-			else if ( sqmQueryPart.getFetchExpression() != null
-					|| sqmQueryPart.getOffsetExpression() != null ) {
-				return true;
+			else if ( queryPart instanceof SqmQueryGroup<?> nestedQueryGroup ) {
+				if ( !canPaginateInDerivedTable( nestedQueryGroup, firstQuerySpec ) ) {
+					return false;
+				}
 			}
 			else {
-				final var limit = queryOptions.peekOriginalLimit();
-				return limit != null && !limit.isEmpty();
+				final var querySpec = queryPart.getFirstQuerySpec();
+				if ( !querySpec.selectsSameRootAs( firstQuerySpec )
+						|| !hasSameJoinTypesBelowCollectionFetches(
+								firstQuerySpec.getFromClause().getRoots().get( 0 ),
+								querySpec.getFromClause().getRoots().get( 0 ),
+								false
+						) ) {
+					return false;
+				}
 			}
 		}
+		return true;
+	}
+
+	/**
+	 * The join which fetches a collection is moved to the outer query as it is in
+	 * the first operand, along with every join below it. Its own type may differ
+	 * between operands, since it always becomes a left join, each operand with an
+	 * inner join keeping the effect of the join in a predicate of its own. But a
+	 * join below it decides which elements belong to the fetched collection, and
+	 * so the operands must agree on its type.
+	 */
+	private static boolean hasSameJoinTypesBelowCollectionFetches(
+			@Nonnull SqmFrom<?, ?> firstFrom,
+			@Nonnull SqmFrom<?, ?> from,
+			boolean belowCollectionFetch) {
+		// The operands have the same join fetches in the same order
+		final var joins = from.getSqmJoins().iterator();
+		for ( var firstJoin : firstFrom.getSqmJoins() ) {
+			if ( firstJoin instanceof SqmAttributeJoin<?, ?> firstFetch && firstFetch.isFetched() ) {
+				final var fetch = nextFetchJoin( joins );
+				if ( fetch == null
+						|| belowCollectionFetch && firstFetch.getSqmJoinType() != fetch.getSqmJoinType()
+						|| !hasSameJoinTypesBelowCollectionFetches(
+								firstFetch,
+								fetch,
+								belowCollectionFetch || firstFetch instanceof AbstractSqmPluralJoin<?, ?, ?>
+						) ) {
+					return false;
+				}
+			}
+		}
+		// Joins created on a treat() are registered on the treated path
+		for ( var firstTreat : firstFrom.getSqmTreats() ) {
+			for ( var treat : from.getSqmTreats() ) {
+				if ( treat.getTreatTarget() == firstTreat.getTreatTarget()
+						&& !hasSameJoinTypesBelowCollectionFetches( firstTreat, treat, belowCollectionFetch ) ) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	private static @Nullable SqmAttributeJoin<?, ?> nextFetchJoin(@Nonnull Iterator<? extends SqmJoin<?, ?>> joins) {
+		while ( joins.hasNext() ) {
+			if ( joins.next() instanceof SqmAttributeJoin<?, ?> attributeJoin && attributeJoin.isFetched() ) {
+				return attributeJoin;
+			}
+		}
+		return null;
 	}
 
 	private static boolean isPercentFetch(SqmQueryPart<?> sqmQueryPart) {
@@ -2303,27 +2573,22 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 	private static Set<SqmPath<?>> collectNonPluralPaths(SqmFromClause fromClause) {
 		final var nonPluralPaths = new HashSet<SqmPath<?>>();
 		for ( var root : fromClause.getRoots() ) {
-			collectPaths( root, nonPluralPaths, true );
+			collectPaths( root, nonPluralPaths );
 		}
 		return nonPluralPaths;
 	}
 
-	private static void collectPaths(SqmFrom<?, ?> from, HashSet<SqmPath<?>> paths, boolean nonPluralFetchOnly) {
+	private static void collectPaths(@Nonnull SqmFrom<?, ?> from, @Nonnull HashSet<SqmPath<?>> paths) {
 		paths.add( from );
 		for ( var sqmJoin : from.getSqmJoins() ) {
-			if ( nonPluralFetchOnly
-					&& sqmJoin instanceof SqmAttributeJoin<?,?> attributeJoin
-					&& attributeJoin.isFetched() ) {
-				if ( !(sqmJoin instanceof AbstractSqmPluralJoin<?, ?, ?>) ) {
-					collectPaths( sqmJoin, paths, true );
-				}
-			}
-			else {
-				collectPaths( sqmJoin, paths, false );
+			// A fetched plural join is moved out of the derived table, along
+			// with every join below it, wherever it occurs in the from clause
+			if ( !( sqmJoin instanceof AbstractSqmPluralJoin<?, ?, ?> pluralJoin && pluralJoin.isFetched() ) ) {
+				collectPaths( sqmJoin, paths );
 			}
 		}
 		for ( var sqmTreat : from.getSqmTreats() ) {
-			collectPaths( sqmTreat, paths, nonPluralFetchOnly );
+			collectPaths( sqmTreat, paths );
 		}
 	}
 
@@ -2370,17 +2635,22 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 
 	/**
 	 * True when a fetched plural join is reachable from {@code group} either
-	 * directly or through a chain of fetched singular joins. The transformer's
-	 * move pass mirrors this walk.
+	 * directly, through a chain of fetched singular joins, through an
+	 * embeddable, or through joins which are not fetched, as when the query
+	 * selects a joined entity. The transformer's move pass mirrors this walk.
 	 */
-	private static boolean hasFetchedPluralReachable(TableGroup group) {
+	private static boolean hasFetchedPluralReachable(@Nonnull TableGroup group) {
 		for ( var join : group.getTableGroupJoins() ) {
 			final var joined = join.getJoinedGroup();
-			if ( joined.isFetched() ) {
-				if ( joined instanceof PluralTableGroup
-						|| hasFetchedPluralReachable( joined ) ) {
-					return true;
-				}
+			if ( joined.isFetched() && joined instanceof PluralTableGroup
+					|| hasFetchedPluralReachable( joined ) ) {
+				return true;
+			}
+		}
+		// An implicit join in an ON clause is a nested join of its parent
+		for ( var join : group.getNestedTableGroupJoins() ) {
+			if ( hasFetchedPluralReachable( join.getJoinedGroup() ) ) {
+				return true;
 			}
 		}
 		return false;
@@ -9338,7 +9608,12 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 							if ( compatibleTableGroup == null || profileCollectionFetch && preserveQueryRows
 									// If the compatible table group is used in the where clause it cannot be reused for fetching
 									|| ( queryPart != null && queryPart.getFirstQuerySpec()
-											.whereClauseContains( compatibleTableGroup.getNavigablePath(), this ) ) ) {
+											.whereClauseContains( compatibleTableGroup.getNavigablePath(), this ) )
+									// Nor can it be reused when it belongs to the rows which are paginated
+									|| isCollectionFetchedOutsidePagination( joinProducer, queryPart ) ) {
+								if ( compatibleTableGroup != null && joinProducer instanceof PluralAttributeMapping ) {
+									fetchesJoinedCollection = true;
+								}
 								final var tableGroupJoin = joinProducer.createTableGroupJoin(
 										fetchablePath,
 										lhs,

@@ -11,6 +11,8 @@ import java.util.Map;
 import java.util.Set;
 
 import jakarta.annotation.Nullable;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
+import org.hibernate.metamodel.CollectionClassification;
 import org.hibernate.metamodel.mapping.EntityMappingType;
 import org.hibernate.metamodel.mapping.JdbcMapping;
 import org.hibernate.metamodel.mapping.SelectableConsumer;
@@ -28,8 +30,8 @@ import org.hibernate.sql.ast.spi.query.expression.Expression;
 import org.hibernate.sql.ast.spi.query.expression.QueryLiteral;
 import org.hibernate.sql.ast.spi.query.expression.QueryTransformer;
 import org.hibernate.sql.ast.spi.query.expression.SqlSelectionExpression;
+import org.hibernate.sql.ast.spi.query.expression.SqlTupleContainer;
 import org.hibernate.sql.ast.spi.query.from.LazyTableGroup;
-import org.hibernate.sql.ast.spi.query.from.VirtualTableGroup;
 import org.hibernate.sql.ast.spi.query.predicate.ExistsPredicate;
 import org.hibernate.sql.ast.spi.query.predicate.FilterPredicate;
 import org.hibernate.sql.ast.spi.query.from.AbstractTableGroup;
@@ -40,6 +42,8 @@ import org.hibernate.sql.ast.spi.query.from.QueryPartTableGroup;
 import org.hibernate.sql.ast.spi.query.from.TableGroup;
 import org.hibernate.sql.ast.spi.query.from.TableGroupJoin;
 import org.hibernate.sql.ast.spi.query.from.TableGroupJoinProducer;
+import org.hibernate.sql.ast.spi.query.select.QueryGroup;
+import org.hibernate.sql.ast.spi.query.select.QueryPart;
 import org.hibernate.sql.ast.spi.query.select.QuerySpec;
 import org.hibernate.sql.ast.spi.query.select.SelectStatement;
 import org.hibernate.sql.ast.spi.query.select.SortSpecification;
@@ -93,115 +97,476 @@ import static org.hibernate.sql.ast.spi.query.from.SqlAstJoinType.*;
  * inside the derived table lets the result consumer load every collection row
  * while assembling each query result once. Explicit non-fetch joins remain
  * inside, so their duplicate results retain distinct row numbers.
+ * <p>
+ * The rows of the derived table are also numbered when the query itself joins
+ * a collection which an entity graph or fetch profile fetches. The join of the
+ * query remains inside, where it determines the rows which are paginated, and
+ * so the derived table has a row for each element of the collection. The fetch
+ * join outside then produces every element once for each of those rows, and
+ * the row number lets a collection take its elements from just one of them.
  *
  * @author Gavin King
  */
 public class CollectionFetchPaginationQueryTransformer implements QueryTransformer {
 	private final boolean groupRowsByOwnerForScroll;
+	private final boolean numberQueryRows;
 	private final Set<TableGroup> profileCollectionFetches;
 
 	public CollectionFetchPaginationQueryTransformer(boolean groupRowsByOwnerForScroll) {
-		this( groupRowsByOwnerForScroll, null );
+		this( groupRowsByOwnerForScroll, false );
+	}
+
+	public CollectionFetchPaginationQueryTransformer(boolean groupRowsByOwnerForScroll, boolean numberQueryRows) {
+		this( groupRowsByOwnerForScroll, numberQueryRows, null );
 	}
 
 	public CollectionFetchPaginationQueryTransformer(
 			boolean groupRowsByOwnerForScroll, Set<TableGroup> profileCollectionFetches) {
+		this( groupRowsByOwnerForScroll, profileCollectionFetches != null, profileCollectionFetches );
+	}
+
+	private CollectionFetchPaginationQueryTransformer(
+			boolean groupRowsByOwnerForScroll,
+			boolean numberQueryRows,
+			@Nullable Set<TableGroup> profileCollectionFetches) {
 		this.groupRowsByOwnerForScroll = groupRowsByOwnerForScroll;
+		this.numberQueryRows = numberQueryRows;
 		this.profileCollectionFetches = profileCollectionFetches;
+	}
+
+	/**
+	 * Whether the rows of a derived table can be numbered, either by a window
+	 * function, or by a native function.
+	 */
+	public static boolean canNumberQueryRows(@Nonnull SessionFactoryImplementor factory) {
+		return factory.getJdbcServices().getDialect().getWindowFunctionSupport().supports( WINDOW_FUNCTIONS )
+			|| factory.getQueryEngine().getSqmFunctionRegistry().findFunctionDescriptor( "rownum" ) != null;
+	}
+
+	/**
+	 * Whether a collection of the given kind holds an element once for each row
+	 * it is read from, so that it must take its elements from just one row of a
+	 * query which repeats its owner.
+	 */
+	public static boolean isBag(@Nonnull CollectionClassification classification) {
+		return classification == CollectionClassification.BAG
+			|| classification == CollectionClassification.ID_BAG;
 	}
 
 	@Override
 	public QuerySpec transform(CteContainer cteContainer, QuerySpec querySpec, SqmToSqlAstConverter converter) {
-		final var primaryRoot = primaryRoot( querySpec.getFromClause().getRoots() );
-		if ( primaryRoot instanceof AbstractTableGroup
-				&& primaryRoot.getModelPart() instanceof EntityMappingType primaryEntity
-				&& primaryRoot.getPrimaryTableReference() instanceof NamedTableReference primaryNamed ) {
-			return transform( querySpec, converter, primaryEntity, primaryNamed, primaryRoot );
+		final var operand = operand( querySpec );
+		// If we discovered a column reference that does not belong to either the
+		// future outer query or the remaining inner query, this transformer can't
+		// safely rewrite the shape. Leave the query unchanged in that case.
+		return operand == null ? querySpec : transform( operand, converter );
+	}
+
+	private @Nonnull QuerySpec transform(@Nonnull Operand operand, @Nonnull SqmToSqlAstConverter converter) {
+		final var querySpec = operand.querySpec();
+		final String primaryAlias = operand.primaryAlias();
+		applyInnerJoinFetchPredicates( querySpec, operand.movedJoins(), converter );
+		// The inner SELECT is rebuilt from scratch, but the outer query still has to
+		// project the original domain results. Capture them before the inner rewrite.
+		final var originalSelections =
+				new ArrayList<>( querySpec.getSelectClause().getSqlSelections() );
+		final var columnNames = rebuildInnerSelect( operand );
+		addProjectedExpressions( querySpec, primaryAlias, columnNames, operand.projectedExpressions() );
+		detachMovedJoins( operand.movedJoins() );
+		flattenSortSpecifications( querySpec );
+		final var originalSortSpecifications =
+				prepareInnerSortSpecifications( querySpec, operand.outerAliases(), primaryAlias, columnNames );
+		var inner = querySpec.asSubQuery();
+		final ColumnReference resultRowIdentifier;
+		if ( numberQueryRows ) {
+			final var numbered = numberQueryRows( inner, converter, operand.primaryRoot(),
+					primaryAlias, operand.primaryTableExpression(), columnNames );
+			inner = numbered.querySpec();
+			resultRowIdentifier = numbered.rowIdentifier();
 		}
 		else {
-			return querySpec;
+			resultRowIdentifier = null;
+		}
+		return outerQuerySpec(
+				querySpec.isRoot(),
+				operand,
+				inner,
+				originalSelections,
+				columnNames,
+				originalSortSpecifications,
+				resultRowIdentifier,
+				converter
+		);
+	}
+
+	/**
+	 * Push the offset and fetch of a set operation whose operands fetch collections
+	 * into a derived table over the set operation itself, with the fetch joins of
+	 * plural attributes moved to an outer query. Given
+	 * <pre>
+	 *     (select b from Book b left join fetch b.authors where b.year = :y
+	 *      union select b from Book b left join fetch b.authors where b.price &lt; :p)
+	 *     order by 1
+	 * </pre>
+	 * with {@code setMaxResults(n)}, the resulting SQL is
+	 * <pre>
+	 *     select ... from (select b.&#42; from (select b.&#42; from Book b where b.year = ?
+	 *                                       union select b.&#42; from Book b where b.price &lt; ?) b
+	 *                          order by b.isbn limit ?) b
+	 *                 left join Author a on a.book_isbn = b.isbn
+	 *                 order by 1
+	 * </pre>
+	 * Every operand is rewritten to the inner query which this transformer produces
+	 * for a query without a set operation. The operands must agree on the root entity
+	 * and on the columns their inner queries expose, which holds when they have the
+	 * same join fetches, as HQL requires. The outer query is built from the first
+	 * operand, whose selections the domain results of the statement refer to.
+	 * <p>
+	 * The operands need not agree on the type of the join which fetches a collection.
+	 * An operand with an inner join fetch keeps only the roots which have an element,
+	 * by a predicate of its own, and the outer query always uses a left join.
+	 * <p>
+	 * The rows of the set operation are limited by a query of their own, and not
+	 * by an offset and fetch of the set operation itself, since not every database
+	 * correctly joins a derived table which is a limited set operation.
+	 *
+	 * @return the outer query, or the given query group if it cannot be rewritten
+	 */
+	public @Nonnull QueryPart transform(@Nonnull QueryGroup queryGroup, @Nonnull SqmToSqlAstConverter converter) {
+		final List<Operand> operands = new ArrayList<>();
+		if ( !collectOperands( queryGroup, operands ) ) {
+			return queryGroup;
+		}
+		final var first = operands.get( 0 );
+		final List<List<SqlSelection>> originalSelections = new ArrayList<>( operands.size() );
+		for ( var operand : operands ) {
+			originalSelections.add( new ArrayList<>( operand.querySpec().getSelectClause().getSqlSelections() ) );
+		}
+		final var originalSortSpecifications =
+				resolveSortSpecifications( queryGroup, originalSelections.get( 0 ) );
+		if ( originalSortSpecifications == null ) {
+			return queryGroup;
+		}
+		List<String> columnNames = null;
+		for ( var operand : operands ) {
+			applyInnerJoinFetchPredicates( operand.querySpec(), operand.movedJoins(), converter );
+			final var operandColumnNames = rebuildInnerSelect( operand );
+			detachMovedJoins( operand.movedJoins() );
+			if ( columnNames == null ) {
+				// The derived tables expose the columns under the names of the first operand
+				columnNames = operandColumnNames;
+			}
+		}
+		// An operand with an inner join fetch now has the effect of that join in a
+		// predicate of its own. The joins of the outer query are shared by every
+		// operand, and must not discard the rows of an operand with a left join fetch.
+		for ( var moved : first.movedJoins() ) {
+			final var join = moved.join();
+			if ( join.getJoinType() == INNER && join.getPredicate() != null ) {
+				join.setJoinType( LEFT );
+			}
+		}
+		final var innerSortSpecifications =
+				queryGroup.hasOffsetOrFetchClause()
+						? prepareInnerSortSpecifications(
+								originalSortSpecifications,
+								operands,
+								originalSelections,
+								columnNames
+						)
+						// Only the outer query needs ordering when no rows are being limited.
+						: List.<SortSpecification>of();
+		final var primaryAlias = first.primaryAlias();
+		final var inner = new QuerySpec( false, 1 );
+		inner.getFromClause().addRoot( createDerivedRoot(
+				converter,
+				first.primaryRoot(),
+				primaryAlias,
+				first.primaryTableExpression(),
+				new ArrayList<>( columnNames ),
+				new QueryGroup( false, queryGroup.getSetOperator(), queryGroup.getQueryParts() )
+		) );
+		final var innerSelections = first.querySpec().getSelectClause().getSqlSelections();
+		for ( int i = 0; i < columnNames.size(); i++ ) {
+			inner.getSelectClause().addSqlSelection( new ResolvedSqlSelection(
+					i,
+					derivedColumn( primaryAlias, columnNames.get( i ), innerSelections.get( i ) ),
+					(BasicType<?>) innerSelections.get( i ).getExpressionType().getSingleJdbcMapping()
+			) );
+		}
+		for ( var sort : innerSortSpecifications ) {
+			inner.addSortSpecification( sort );
+		}
+		inner.setOffsetClauseExpression( queryGroup.getOffsetClauseExpression() );
+		inner.setFetchClauseExpression( queryGroup.getFetchClauseExpression(), queryGroup.getFetchClauseType() );
+		return outerQuerySpec(
+				queryGroup.isRoot(),
+				first,
+				inner,
+				originalSelections.get( 0 ),
+				columnNames,
+				originalSortSpecifications,
+				null,
+				converter
+		);
+	}
+
+	private static @Nonnull ColumnReference derivedColumn(
+			@Nonnull String alias,
+			@Nonnull String columnName,
+			@Nonnull SqlSelection selection) {
+		return new ColumnReference(
+				alias,
+				columnName,
+				false,
+				null,
+				selection.getExpressionType().getSingleJdbcMapping()
+		);
+	}
+
+	private boolean collectOperands(@Nonnull QueryGroup queryGroup, @Nonnull List<Operand> operands) {
+		final List<QuerySpec> querySpecs = new ArrayList<>();
+		for ( var queryPart : queryGroup.getQueryParts() ) {
+			// An operand which is ordered or limited itself has rows we can't identify
+			// with the rows of its root entity once its fetch joins are moved out
+			if ( queryPart.hasSortSpecifications() || queryPart.hasOffsetOrFetchClause() ) {
+				return false;
+			}
+			queryPart.visitQuerySpecs( querySpecs::add );
+		}
+		for ( var querySpec : querySpecs ) {
+			final var operand =
+					querySpec.hasSortSpecifications() || querySpec.hasOffsetOrFetchClause()
+							? null
+							: operand( querySpec );
+			if ( operand == null
+					|| !operand.projectedExpressions().isEmpty()
+					|| !operands.isEmpty() && !operand.exposesSameColumnsAs( operands.get( 0 ) ) ) {
+				return false;
+			}
+			operands.add( operand );
+		}
+		return !operands.isEmpty();
+	}
+
+	/**
+	 * The sort specifications of a query group refer to the selections of its first
+	 * query by position alone. Resolve them to those selections, as if they belonged
+	 * to the first query, so that we know which of them depend on a moved join.
+	 */
+	private static @Nullable List<SortSpecification> resolveSortSpecifications(
+			@Nonnull QueryGroup queryGroup,
+			@Nonnull List<SqlSelection> originalSelections) {
+		if ( !queryGroup.hasSortSpecifications() ) {
+			return emptyList();
+		}
+		flattenSortSpecifications( queryGroup );
+		final List<SortSpecification> sortSpecifications = new ArrayList<>();
+		for ( var sort : queryGroup.getSortSpecifications() ) {
+			if ( sort.getSortExpression() instanceof SqlSelectionExpression selectionExpression ) {
+				final var selection = findSqlSelection(
+						originalSelections,
+						selectionExpression.getSelection().getValuesArrayPosition()
+				);
+				if ( selection == null ) {
+					return null;
+				}
+				sortSpecifications.add( sort.withSortExpression( new SqlSelectionExpression( selection ) ) );
+			}
+			else {
+				return null;
+			}
+		}
+		return sortSpecifications;
+	}
+
+	private static @Nullable SqlSelection findSqlSelection(
+			@Nonnull List<SqlSelection> sqlSelections,
+			int valuesArrayPosition) {
+		for ( var sqlSelection : sqlSelections ) {
+			if ( sqlSelection.getValuesArrayPosition() == valuesArrayPosition ) {
+				return sqlSelection;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * The sort specifications which order the rows of the set operation before
+	 * they are limited. As for a single query, an ordering which depends on a
+	 * moved join can only be applied by the outer query.
+	 */
+	private static @Nonnull List<SortSpecification> prepareInnerSortSpecifications(
+			@Nonnull List<SortSpecification> originalSortSpecifications,
+			@Nonnull List<Operand> operands,
+			@Nonnull List<List<SqlSelection>> originalSelections,
+			@Nonnull List<String> columnNames) {
+		final var first = operands.get( 0 );
+		final var innerSelections = first.querySpec().getSelectClause().getSqlSelections();
+		final List<SortSpecification> innerSortSpecifications =
+				new ArrayList<>( originalSortSpecifications.size() );
+		for ( var sort : originalSortSpecifications ) {
+			final var original = ( (SqlSelectionExpression) sort.getSortExpression() ).getSelection();
+			if ( !sqlAstReferencesAnyAlias( original, first.outerAliases(), first.primaryAlias() ) ) {
+				var selection = findSqlSelection( innerSelections, original.getExpression() );
+				if ( selection == null ) {
+					// Every operand must expose the expression which
+					// occupies this position of its original selections
+					final int index = originalSelections.get( 0 ).indexOf( original );
+					final int position = columnNames.size();
+					for ( int i = 0; i < operands.size(); i++ ) {
+						final var operandSelection = originalSelections.get( i ).get( index );
+						operands.get( i ).querySpec().getSelectClause().getSqlSelections().add(
+								new ResolvedSqlSelection(
+										position,
+										operandSelection.getExpression(),
+										(BasicType<?>) operandSelection.getExpressionType()
+								)
+						);
+					}
+					columnNames.add( "hib_gen_" + position );
+					selection = innerSelections.get( position );
+				}
+				innerSortSpecifications.add( sort.withSortExpression( derivedColumn(
+						first.primaryAlias(),
+						columnNames.get( innerSelections.indexOf( selection ) ),
+						selection
+				) ) );
+			}
+		}
+		return innerSortSpecifications;
+	}
+
+	/**
+	 * A sort specification for an entity or embeddable value is a tuple of its
+	 * columns, some of which might belong to a moved join. Sort by each column
+	 * separately, so that the others can still order the inner query.
+	 */
+	private static void flattenSortSpecifications(@Nonnull QueryPart queryPart) {
+		if ( queryPart.hasSortSpecifications() ) {
+			final var sortSpecifications = queryPart.getSortSpecifications();
+			final List<SortSpecification> flattened = new ArrayList<>( sortSpecifications.size() );
+			for ( var sort : sortSpecifications ) {
+				final var sqlTuple = SqlTupleContainer.getSqlTuple( sort.getSortExpression() );
+				if ( sqlTuple == null ) {
+					flattened.add( sort );
+				}
+				else {
+					for ( var expression : sqlTuple.getExpressions() ) {
+						flattened.add( sort.withSortExpression( expression ) );
+					}
+				}
+			}
+			sortSpecifications.clear();
+			sortSpecifications.addAll( flattened );
 		}
 	}
 
-	private QuerySpec transform(
-			QuerySpec querySpec,
-			SqmToSqlAstConverter converter,
-			EntityMappingType primaryEntity,
-			NamedTableReference primaryTableReference,
-			TableGroup primaryRoot) {
-		final String primaryAlias = primaryTableReference.getIdentificationVariable();
-		final String primaryTableExpr = primaryTableReference.getTableExpression();
+	private @Nonnull QuerySpec outerQuerySpec(
+			boolean root,
+			@Nonnull Operand operand,
+			@Nonnull QueryPart inner,
+			@Nonnull List<SqlSelection> originalSelections,
+			@Nonnull List<String> columnNames,
+			@Nonnull List<SortSpecification> originalSortSpecifications,
+			@Nullable ColumnReference resultRowIdentifier,
+			@Nonnull SqmToSqlAstConverter converter) {
+		final String primaryAlias = operand.primaryAlias();
+		final var outer = new QuerySpec( root, 1 );
+		final var derivedRoot = createDerivedRoot(
+				converter,
+				operand.primaryRoot(),
+				primaryAlias,
+				operand.primaryTableExpression(),
+				columnNames,
+				inner
+		);
+		outer.getFromClause().addRoot( derivedRoot );
+		final var rewriter =
+				new ColumnReferenceRewriter( operand.absorption(), primaryAlias, operand.projectedExpressions() );
+		reattachMovedJoins( derivedRoot, operand.movedJoins(), rewriter );
+		addOuterSelections( outer, originalSelections, rewriter );
+		if ( resultRowIdentifier != null ) {
+			addResultRowIdentifierSelection( outer, originalSelections.size(), resultRowIdentifier );
+		}
+		addOuterSortSpecifications(
+				outer,
+				originalSortSpecifications,
+				operand.outerAliases(),
+				primaryAlias,
+				operand.primaryEntity(),
+				rewriter,
+				resultRowIdentifier
+		);
+		return outer;
+	}
 
-		final var roots = querySpec.getFromClause().getRoots();
-		final var movedJoins = collectMovedJoins( primaryRoot );
-		if ( profileCollectionFetches != null ) {
-			for ( var root : roots ) {
-				if ( root != primaryRoot ) {
-					collectMovedPluralFetches( root, movedJoins );
+	/**
+	 * A query whose root entity can be isolated in a derived table, together
+	 * with what must move out of that derived table, and what it must expose.
+	 */
+	private record Operand(
+			@Nonnull QuerySpec querySpec,
+			@Nonnull TableGroup primaryRoot,
+			@Nonnull EntityMappingType primaryEntity,
+			@Nonnull String primaryAlias,
+			@Nonnull String primaryTableExpression,
+			@Nonnull List<MovedJoin> movedJoins,
+			@Nonnull Set<String> outerAliases,
+			@Nonnull Map<Expression, ColumnReference> projectedExpressions,
+			@Nonnull Map<AbsorbedKey, AbsorbedColumn> absorption) {
+
+		boolean exposesSameColumnsAs(@Nonnull Operand operand) {
+			if ( primaryEntity != operand.primaryEntity || absorption.size() != operand.absorption.size() ) {
+				return false;
+			}
+			final var absorbedColumns = absorption.values().iterator();
+			for ( var absorbedColumn : operand.absorption.values() ) {
+				if ( absorbedColumns.next().jdbcMapping != absorbedColumn.jdbcMapping ) {
+					return false;
 				}
 			}
+			return true;
 		}
-		// Aliases that will still be directly reachable from the outer query after
-		// the plural fetch joins are moved there. Anything else referenced by the
-		// outer query has to be projected through the derived table first.
-		final var outerAliases = collectOuterAliases( primaryAlias, movedJoins );
-		final var projectedExpressions = collectProjectedExpressions( querySpec, outerAliases, primaryAlias );
-		final var absorption = collectAbsorption( querySpec, roots, movedJoins, outerAliases, projectedExpressions );
-		if ( absorption == null ) {
-			// If we discovered a column reference that does not belong to either the
-			// future outer query or the remaining inner query, this transformer can't
-			// safely rewrite the shape. Leave the query unchanged in that case.
-			return querySpec;
+	}
+
+	private @Nullable Operand operand(@Nonnull QuerySpec querySpec) {
+		final var roots = querySpec.getFromClause().getRoots();
+		final var primaryRoot = primaryRoot( roots );
+		if ( primaryRoot instanceof AbstractTableGroup
+				&& primaryRoot.getModelPart() instanceof EntityMappingType primaryEntity
+				&& primaryRoot.getPrimaryTableReference() instanceof NamedTableReference primaryTableReference ) {
+			final String primaryAlias = primaryTableReference.getIdentificationVariable();
+			final var movedJoins = collectMovedJoins( primaryRoot );
+			if ( profileCollectionFetches != null ) {
+				for ( var root : roots ) {
+					if ( root != primaryRoot ) {
+						collectMovedPluralFetches( root, movedJoins );
+					}
+				}
+			}
+			// Aliases that will still be directly reachable from the outer query after
+			// the plural fetch joins are moved there. Anything else referenced by the
+			// outer query has to be projected through the derived table first.
+			final var outerAliases = collectOuterAliases( primaryAlias, movedJoins );
+			final var projectedExpressions = collectProjectedExpressions( querySpec, outerAliases, primaryAlias );
+			final var absorption = collectAbsorption( querySpec, roots, movedJoins, outerAliases, projectedExpressions );
+			return absorption == null
+					? null
+					: new Operand(
+							querySpec,
+							primaryRoot,
+							primaryEntity,
+							primaryAlias,
+							primaryTableReference.getTableExpression(),
+							movedJoins,
+							outerAliases,
+							projectedExpressions,
+							absorption
+					);
 		}
 		else {
-			applyInnerJoinFetchPredicates( querySpec, movedJoins, converter );
-			// The inner SELECT is rebuilt from scratch, but the outer query still has to
-			// project the original domain results. Capture them before the inner rewrite.
-			final var originalSelections =
-					new ArrayList<>( querySpec.getSelectClause().getSqlSelections() );
-			final var columnNames =
-					rebuildInnerSelect( querySpec, primaryEntity, primaryTableExpr, primaryAlias, absorption );
-			addProjectedExpressions( querySpec, primaryAlias, columnNames, projectedExpressions );
-			detachMovedJoins( movedJoins );
-			final var originalSortSpecifications =
-					prepareInnerSortSpecifications( querySpec, outerAliases, primaryAlias, columnNames );
-			var inner = querySpec.asSubQuery();
-			final ColumnReference resultRowIdentifier;
-			if ( profileCollectionFetches != null ) {
-				final var numbered = numberQueryRows( inner, converter, primaryRoot,
-						primaryAlias, primaryTableExpr, columnNames );
-				inner = numbered.querySpec();
-				resultRowIdentifier = numbered.rowIdentifier();
-			}
-			else {
-				resultRowIdentifier = null;
-			}
-			final var outer = new QuerySpec( querySpec.isRoot(), 1 );
-			final var derivedRoot = createDerivedRoot(
-					converter,
-					primaryRoot,
-					primaryAlias,
-					primaryTableExpr,
-					columnNames,
-					inner
-			);
-			outer.getFromClause().addRoot( derivedRoot );
-			final var rewriter = new ColumnReferenceRewriter( absorption, primaryAlias, projectedExpressions );
-			reattachMovedJoins( derivedRoot, movedJoins, rewriter );
-			addOuterSelections( outer, originalSelections, rewriter );
-			if ( resultRowIdentifier != null ) {
-				addResultRowIdentifierSelection( outer, originalSelections.size(), resultRowIdentifier );
-			}
-			addOuterSortSpecifications(
-					outer,
-					originalSortSpecifications,
-					outerAliases,
-					primaryAlias,
-					primaryEntity,
-					rewriter,
-					resultRowIdentifier
-			);
-			return outer;
+			return null;
 		}
 	}
 
@@ -513,6 +878,16 @@ public class CollectionFetchPaginationQueryTransformer implements QueryTransform
 		return strippedGroup;
 	}
 
+	private static @Nonnull List<String> rebuildInnerSelect(@Nonnull Operand operand) {
+		return rebuildInnerSelect(
+				operand.querySpec(),
+				operand.primaryEntity(),
+				operand.primaryTableExpression(),
+				operand.primaryAlias(),
+				operand.absorption()
+		);
+	}
+
 	private static List<String> rebuildInnerSelect(
 			QuerySpec querySpec,
 			EntityMappingType primaryEntity,
@@ -690,7 +1065,7 @@ public class CollectionFetchPaginationQueryTransformer implements QueryTransform
 			String primaryAlias,
 			String primaryTableExpr,
 			List<String> columnNames,
-			QuerySpec inner) {
+			@Nonnull QueryPart inner) {
 		// Reuse the original root alias as the derived-table alias so existing outer
 		// references to the root can keep using that qualifier unchanged.
 		return new QueryPartTableGroup(
@@ -869,14 +1244,17 @@ public class CollectionFetchPaginationQueryTransformer implements QueryTransform
 		return null;
 	}
 
-	private static boolean hasFetchedPluralReachable(TableGroup group) {
+	private static boolean hasFetchedPluralReachable(@Nonnull TableGroup group) {
 		for ( var join : group.getTableGroupJoins() ) {
 			final var joined = join.getJoinedGroup();
-			if ( joined.isFetched() ) {
-				if ( joined instanceof PluralTableGroup
-						|| hasFetchedPluralReachable( joined ) ) {
-					return true;
-				}
+			if ( joined.isFetched() && joined instanceof PluralTableGroup
+					|| hasFetchedPluralReachable( joined ) ) {
+				return true;
+			}
+		}
+		for ( var join : group.getNestedTableGroupJoins() ) {
+			if ( hasFetchedPluralReachable( join.getJoinedGroup() ) ) {
+				return true;
 			}
 		}
 		return false;
@@ -884,23 +1262,31 @@ public class CollectionFetchPaginationQueryTransformer implements QueryTransform
 
 	/**
 	 * Collect every fetched plural {@code TableGroupJoin} reachable from
-	 * {@code group} either directly or through a chain of fetched singulars,
-	 * pairing each with its parent {@code TableGroup} so the rewrite can
-	 * detach it from the right place.
+	 * {@code group} either directly, through a chain of fetched singulars,
+	 * through an embeddable, or through joins which are not fetched, pairing
+	 * each with its parent {@code TableGroup} so the rewrite can detach it
+	 * from the right place. A join which is not fetched stays in the inner
+	 * query, where it belongs to the rows being limited, and the columns of
+	 * a joined entity which the moved fetch or the outer query refers to are
+	 * absorbed.
 	 */
-	private void collectMovedPluralFetches(TableGroup group, List<MovedJoin> out) {
+	private void collectMovedPluralFetches(@Nonnull TableGroup group, @Nonnull List<MovedJoin> out) {
 		for ( var join : group.getTableGroupJoins() ) {
 			final var joined = join.getJoinedGroup();
-			if ( joined.isFetched() && !(joined instanceof VirtualTableGroup) ) {
-				if ( joined instanceof PluralTableGroup
-						&& ( profileCollectionFetches == null || profileCollectionFetches.contains( joined ) ) ) {
-					out.add( new MovedJoin( group, join ) );
-				}
-				else {
-					// Walk through fetched singulars looking for nested plural fetches.
-					collectMovedPluralFetches( joined, out );
-				}
+			if ( joined.isFetched()
+					&& joined instanceof PluralTableGroup
+					&& ( profileCollectionFetches == null || profileCollectionFetches.contains( joined ) ) ) {
+				out.add( new MovedJoin( group, join ) );
 			}
+			else {
+				// Walk through fetched singulars, through embeddables, and through
+				// joins which are not fetched, looking for nested plural fetches.
+				collectMovedPluralFetches( joined, out );
+			}
+		}
+		// An implicit join in an ON clause is a nested join of its parent
+		for ( var join : group.getNestedTableGroupJoins() ) {
+			collectMovedPluralFetches( join.getJoinedGroup(), out );
 		}
 	}
 

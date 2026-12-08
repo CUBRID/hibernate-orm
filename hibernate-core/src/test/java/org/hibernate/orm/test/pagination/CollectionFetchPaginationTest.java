@@ -178,11 +178,11 @@ public class CollectionFetchPaginationTest {
 	}
 
 	private static void assertWrappedBooks(List<?> rows, int first, int max) {
-		assertEquals( 3 * max, rows.size() );
+		assertEquals( max, rows.size() );
 		for ( int i = 0; i < rows.size(); i++ ) {
 			var row = rows.get( i );
 			var book = (Book) (row instanceof Tuple tuple ? tuple.get( 0 ) : ((Object[]) row)[0]);
-			assertEquals( "isbn-" + (first + i / 3), book.getIsbn() );
+			assertEquals( "isbn-" + (first + i), book.getIsbn() );
 			assertTrue( Hibernate.isInitialized( book.getAuthors() ) );
 			assertEquals( 3, book.getAuthors().size() );
 		}
@@ -258,6 +258,45 @@ public class CollectionFetchPaginationTest {
 			assertEquals( 2, books.size() );
 			assertEquals( "isbn-0", books.get( 0 ).getIsbn() );
 			assertEquals( "isbn-1", books.get( 1 ).getIsbn() );
+			assertEquals( 3, books.get( 0 ).getAuthors().size() );
+			assertEquals( 3, books.get( 1 ).getAuthors().size() );
+
+			assertEquals( 1, sql.getSqlQueries().size() );
+			assertTrue( sql.getSqlQueries().get( 0 ).toLowerCase().contains( "from (select" ) );
+		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21372")
+	void fetchJoinWithQueryOptionsReplacingLimitClause(SessionFactoryScope scope) {
+		scope.inTransaction( s -> {
+			// just as without the fetch join, a limit set via the query options
+			// replaces the offset and limit written in the query
+			final List<Book> books = s.createSelectionQuery(
+					"from Book b left join fetch b.authors order by b.isbn limit 1 offset 3",
+					Book.class
+			).setFirstResult( 1 ).setMaxResults( 2 ).list();
+
+			assertEquals( List.of( "isbn-1", "isbn-2" ), books.stream().map( Book::getIsbn ).toList() );
+			assertEquals( 3, books.get( 0 ).getAuthors().size() );
+			assertEquals( 3, books.get( 1 ).getAuthors().size() );
+		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21372")
+	void fetchJoinWithPositionalEntityOrderBy(SessionFactoryScope scope) {
+		final CollectingStatementObserver sql = scope.getCollectingStatementObserver();
+		scope.inTransaction( s -> {
+			sql.clear();
+
+			final List<Book> books = s.createSelectionQuery(
+					"select b from Book b join fetch b.authors order by 1 desc",
+					Book.class
+			).setFirstResult( 1 ).setMaxResults( 2 ).list();
+
+			// the derived table must be ordered before it is limited
+			assertEquals( List.of( "isbn-3", "isbn-2" ), books.stream().map( Book::getIsbn ).toList() );
 			assertEquals( 3, books.get( 0 ).getAuthors().size() );
 			assertEquals( 3, books.get( 1 ).getAuthors().size() );
 
