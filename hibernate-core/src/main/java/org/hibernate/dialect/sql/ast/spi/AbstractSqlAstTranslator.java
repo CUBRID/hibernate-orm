@@ -202,6 +202,7 @@ import org.hibernate.sql.spi.ParameterMarkerStrategy;
 import org.hibernate.sql.spi.SqlAppender;
 import org.hibernate.sql.ast.spi.model.ColumnValueBinding;
 import org.hibernate.sql.ast.spi.model.TenantIdColumnValueBinding;
+import org.hibernate.sql.ast.spi.model.ColumnValueParameter;
 import org.hibernate.sql.ast.spi.model.ColumnWriteFragment;
 import org.hibernate.sql.ast.spi.model.LogicalTableUpdate;
 import org.hibernate.sql.ast.spi.model.TableMutation;
@@ -218,6 +219,7 @@ import org.hibernate.sql.results.internal.SqlSelectionImpl;
 import org.hibernate.type.BasicType;
 import org.hibernate.type.SqlTypes;
 import org.hibernate.type.StandardBasicTypes;
+import org.hibernate.type.descriptor.ParameterContext;
 import org.hibernate.type.descriptor.WrapperOptions;
 import org.hibernate.type.descriptor.converter.spi.BasicValueConverter;
 import org.hibernate.type.descriptor.java.JavaType;
@@ -1767,7 +1769,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 			@Nullable ColumnReference columnReference,
 			Expression expression) {
 		if ( columnReference != null ) {
-			transformWrite( columnReference, expression ).accept( this );
+			renderDirectColumnValue( transformWrite( columnReference, expression ) );
 		}
 		else if ( hasValueTransformer( assignable.getColumnReferences() ) ) {
 			final var tuple = getSqlTuple( expression );
@@ -1781,7 +1783,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 			new SqlTuple( values, tuple.getExpressionType() ).accept( this );
 		}
 		else {
-			expression.accept( this );
+			renderDirectColumnValue( expression );
 		}
 	}
 
@@ -2552,7 +2554,8 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 
 	protected final void visitValuesList(List<Values> valuesList) {
 		if ( dialect.getValuesListSupport().supports( ValuesListSupport.Context.INSERT ) ) {
-			renderValuesListStandard( valuesList );
+			// The elements of the values clause of an insert statement are direct column values
+			renderValuesListStandard( valuesList, true );
 		}
 		else if ( !supportsUnionInInsertTopLevelSelect() ) {
 			appendSql( "select * from (" );
@@ -2572,6 +2575,10 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 	}
 
 	protected final void renderValuesListStandard(List<Values> valuesList) {
+		renderValuesListStandard( valuesList, false );
+	}
+
+	private void renderValuesListStandard(List<Values> valuesList, boolean directColumnValues) {
 		appendSql("values");
 		final var clauseStack = getClauseStack();
 		try {
@@ -2586,7 +2593,12 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 					if ( j != 0 ) {
 						appendSql( COMMA_SEPARATOR_CHAR );
 					}
-					expressions.get( j ).accept( this );
+					if ( directColumnValues ) {
+						renderDirectColumnValue( expressions.get( j ) );
+					}
+					else {
+						expressions.get( j ).accept( this );
+					}
 				}
 				appendSql( ')' );
 			}
@@ -9348,6 +9360,58 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 		renderParameterAsParameter( parameterPosition, jdbcParameter );
 	}
 
+	/// Renders an expression at a position where it is directly the value of a column,
+	/// i.e. as element of the `values` clause of an `insert` statement or as right hand side
+	/// of an assignment in the `set` clause of an `update` statement.
+	/// This applies to query parameters as well as to the value expressions of table mutations.
+	/// If the expression is rendered as nothing but a parameter marker, the binder of the parameter
+	/// is registered with [ParameterContext#DIRECT_COLUMN_VALUE], which allows a
+	/// [org.hibernate.type.descriptor.ValueBinder] to choose a more efficient way to bind the value.
+	///
+	/// @since 8.0
+	@Incubating(since = "8.0")
+	protected final void renderDirectColumnValue(Expression expression) {
+		final int start = sqlBuffer.length();
+		final int binderCount = parameterBinders.size();
+		// With native parameter markers, the binder is shared by all occurrences of the parameter
+		final int sharedPosition = expression instanceof JdbcParameter jdbcParameter
+				? getParameterBinderPosition( jdbcParameter )
+				: -1;
+		final var sharedBinder = sharedPosition == -1 ? null : parameterBinders.get( sharedPosition - 1 );
+
+		expression.accept( this );
+
+		final int parameterPosition;
+		if ( sharedBinder != null && parameterBinders.size() == binderCount ) {
+			parameterPosition = sharedPosition;
+		}
+		else if ( sharedBinder == null && parameterBinders.size() == binderCount + 1 ) {
+			parameterPosition = binderCount + 1;
+		}
+		else {
+			// The expression is not rendered as a single parameter
+			return;
+		}
+		final var expressionType = expression.getExpressionType();
+		if ( expressionType != null && expressionType.getJdbcTypeCount() == 1 ) {
+			final String parameterMarker = parameterMarkerStrategy.createMarker(
+					parameterPosition,
+					expressionType.getSingleJdbcMapping().getJdbcType()
+			);
+			if ( parameterMarker.contentEquals( sqlBuffer.subSequence( start, sqlBuffer.length() ) ) ) {
+				// Nothing but the parameter marker was rendered
+				parameterBinders.set(
+						parameterPosition - 1,
+						// A shared binder only has the context if all previous occurrences are direct column values
+						sharedBinder == null
+								? parameterBinders.get( parameterPosition - 1 )
+										.withParameterContext( ParameterContext.DIRECT_COLUMN_VALUE )
+								: sharedBinder
+				);
+			}
+		}
+	}
+
 	protected void renderWrappedParameter(JdbcParameter jdbcParameter) {
 		withClause( Clause.SELECT, () -> {
 			appendSql( "(select " );
@@ -9389,8 +9453,28 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 			if ( binderIndex == -1 ) {
 				parameterIdToBinderIndex[parameterId] = binderIndex = addParameterBinderOnly( parameterBinder );
 			}
+			else {
+				// The binder is shared by all occurrences of the parameter,
+				// so it may only keep a context which is valid for all occurrences
+				parameterBinders.set(
+						binderIndex - 1,
+						parameterBinders.get( binderIndex - 1 ).withParameterContext( ParameterContext.OTHER )
+				);
+			}
 			return binderIndex;
 		}
+	}
+
+	/// The position of the binder which is already registered for the parameter
+	/// and shared by all its occurrences, or -1 if there is none.
+	private int getParameterBinderPosition(JdbcParameter parameter) {
+		final Integer parameterId = parameter.getParameterId();
+		return ParameterMarkerStrategyStandard.isStandardRenderer( parameterMarkerStrategy )
+			|| parameterId == null
+			|| parameterIdToBinderIndex == null
+			|| parameterId >= parameterIdToBinderIndex.length
+				? -1
+				: parameterIdToBinderIndex[parameterId];
 	}
 
 	private static int[] ensureCapacity(int[] array, int minCapacity) {
@@ -11296,7 +11380,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 				if ( columnPosition > 0 ) {
 					sqlBuffer.append( ',' );
 				}
-				columnValueBinding.getValueExpression().accept( this );
+				renderDirectColumnValue( columnValueBinding.getValueExpression() );
 			} );
 		} );
 
@@ -11630,7 +11714,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 				}
 				sqlBuffer.append( columnValueBinding.getColumnReference().getColumnExpression() );
 				sqlBuffer.append( '=' );
-				columnValueBinding.getValueExpression().accept( this );
+				renderDirectColumnValue( columnValueBinding.getValueExpression() );
 			} );
 		}
 		finally {
@@ -11881,6 +11965,8 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 
 	protected void simpleColumnWriteFragmentRendering(ColumnWriteFragment columnWriteFragment) {
 		appendSql( columnWriteFragment.getFragment() );
-		columnWriteFragment.getParameters().forEach( this::addParameterBinder );
+		for ( ColumnValueParameter parameter : columnWriteFragment.getParameters() ) {
+			addParameterBinder( parameter );
+		}
 	}
 }
