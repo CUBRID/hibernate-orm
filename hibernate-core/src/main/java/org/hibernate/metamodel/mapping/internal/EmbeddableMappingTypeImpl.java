@@ -498,7 +498,8 @@ public class EmbeddableMappingTypeImpl extends AbstractEmbeddableMapping impleme
 					temporalPrecision = column.getTemporalPrecision();
 					isLob = column.isSqlTypeLob( creationContext.getMetadata() );
 					nullable = bootPropertyDescriptor.isOptional() && column.isNullable() ;
-					selectablePath = basicValue.createSelectablePath( column.getQuotedName( dialect ) );
+					selectablePath = basicValue.createSelectablePath(
+							basicValue.getAggregateColumn() == null ? column.getQuotedName( dialect ) : column.getName() );
 					MappingModelCreationHelper.resolveAggregateColumnBasicType( creationProcess, role, column );
 				}
 				else {

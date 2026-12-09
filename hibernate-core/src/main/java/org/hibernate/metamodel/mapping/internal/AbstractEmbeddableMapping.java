@@ -344,7 +344,8 @@ public abstract class AbstractEmbeddableMapping implements EmbeddableMappingType
 					temporalPrecision = column.getTemporalPrecision();
 					nullable = column.isNullable();
 					isLob = column.isSqlTypeLob( creationContext.getMetadata() );
-					selectablePath = basicValue.createSelectablePath( column.getQuotedName( dialect ) );
+					selectablePath = basicValue.createSelectablePath(
+							basicValue.getAggregateColumn() == null ? column.getQuotedName( dialect ) : column.getName() );
 					MappingModelCreationHelper.resolveAggregateColumnBasicType( creationProcess, role, column );
 				}
 				else {

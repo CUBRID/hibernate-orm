@@ -60,10 +60,9 @@ public final class AggregateColumn extends Column {
 	private static SelectablePath getSelectablePath(Component component) {
 		final var aggregateColumn = component.getAggregateColumn();
 		final var parent = component.getParentAggregateColumn();
-		final String simpleAggregateName = aggregateColumn.getQuotedName();
 		return parent == null
-				? new SelectablePath( simpleAggregateName )
-				: getSelectablePath( parent.getComponent() ).append( simpleAggregateName );
+				? new SelectablePath( aggregateColumn.getQuotedName( component.getMetadata().getDatabase().getDialect() ) )
+				: getSelectablePath( parent.getComponent() ).append( aggregateColumn.getName() );
 	}
 
 	public String getAggregateReadExpressionTemplate(Dialect dialect) {
