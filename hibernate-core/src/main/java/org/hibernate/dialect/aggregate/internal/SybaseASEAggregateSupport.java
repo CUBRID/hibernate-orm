@@ -98,7 +98,7 @@ public class SybaseASEAggregateSupport extends AggregateSupportImpl {
 						// We encode binary data as hex, so we have to decode here
 						return template.replace(
 								placeholder,
-								"strtobin(xmlextract(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression + "/text()" ) + " returns varchar(16384)))"
+								"strtobin(xmlextract(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) + "/text()" ) + " returns varchar(16384)))"
 						);
 					case DATE:
 					case TIME:
@@ -107,12 +107,12 @@ public class SybaseASEAggregateSupport extends AggregateSupportImpl {
 						// Cast from clob to varchar first
 						return template.replace(
 								placeholder,
-								"cast(str_replace(xmlextract(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression + "/text()" ) + " returns varchar(36)),'Z','') as " + getNarrowCastTypeName( column, typeConfiguration ) + ")"
+								"cast(str_replace(xmlextract(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) + "/text()" ) + " returns varchar(36)),'Z','') as " + getNarrowCastTypeName( column, typeConfiguration ) + ")"
 						);
 					case SQLXML:
 						return template.replace(
 								placeholder,
-								xmlExtractForConcat( "'<" + XmlHelper.ROOT_TAG + ">'+", aggregateParentReadExpression, columnExpression + "/*", "+'</" + XmlHelper.ROOT_TAG + ">'" )
+								xmlExtractForConcat( "'<" + XmlHelper.ROOT_TAG + ">'+", aggregateParentReadExpression, StringHelper.unquote( columnExpression ) + "/*", "+'</" + XmlHelper.ROOT_TAG + ">'" )
 						);
 					case XML_ARRAY:
 						if ( typeConfiguration.getCurrentBaseSqlTypeIndicators().isXmlFormatMapperLegacyFormatEnabled() ) {
@@ -121,7 +121,7 @@ public class SybaseASEAggregateSupport extends AggregateSupportImpl {
 						else {
 							return template.replace(
 									placeholder,
-									xmlExtractForConcat( "'<Collection>'+", aggregateParentReadExpression, columnExpression + "/*", "+'</Collection>'" )
+									xmlExtractForConcat( "'<Collection>'+", aggregateParentReadExpression, StringHelper.unquote( columnExpression ) + "/*", "+'</Collection>'" )
 							);
 						}
 					case CHAR:
@@ -135,20 +135,20 @@ public class SybaseASEAggregateSupport extends AggregateSupportImpl {
 						// xmlextract() unfortunately does not resolve XML entities, so we use str_replace to do that
 						return template.replace(
 								placeholder,
-								"cast(str_replace(str_replace(str_replace(str_replace(xmlextract(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression + "/text()" ) + " returns varchar(16384)),'&lt;','<'),'&gt;','>'),'&quot;','\"'),'&amp;','&') as " + getNarrowCastTypeName( column, typeConfiguration ) + ")"
+								"cast(str_replace(str_replace(str_replace(str_replace(xmlextract(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) + "/text()" ) + " returns varchar(16384)),'&lt;','<'),'&gt;','>'),'&quot;','\"'),'&amp;','&') as " + getNarrowCastTypeName( column, typeConfiguration ) + ")"
 						);
 					case UUID:
 						if ( SqlTypes.isBinaryType( column.getJdbcMapping().getJdbcType().getDdlTypeCode() ) ) {
 							return template.replace(
 									placeholder,
-									"strtobin(str_replace(xmlextract(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression + "/text()" ) + " returns varchar(36)),'-',null))"
+									"strtobin(str_replace(xmlextract(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) + "/text()" ) + " returns varchar(36)),'-',null))"
 							);
 						}
 						// Fall-through intended
 					default:
 						return template.replace(
 								placeholder,
-								"cast(xmlextract(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression + "/text()" ) + " returns varchar(16384)) as " + getNarrowCastTypeName( column, typeConfiguration ) + ")"
+								"cast(xmlextract(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) + "/text()" ) + " returns varchar(16384)) as " + getNarrowCastTypeName( column, typeConfiguration ) + ")"
 						);
 				}
 		}

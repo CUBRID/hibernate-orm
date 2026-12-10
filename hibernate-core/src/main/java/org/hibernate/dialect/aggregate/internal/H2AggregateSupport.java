@@ -56,7 +56,7 @@ public class H2AggregateSupport extends AggregateSupportImpl {
 			case JSON:
 				final String readExpression = aggregateParentReadExpression.isEmpty() ?
 						columnExpression
-						: "(" + aggregateParentReadExpression + ").\"" + columnExpression + "\"";
+						: "(" + aggregateParentReadExpression + ").\"" + StringHelper.unquote( columnExpression ) + "\"";
 				switch ( column.getJdbcMapping().getJdbcType().getDefaultSqlTypeCode() ) {
 					case JSON:
 					case JSON_ARRAY:

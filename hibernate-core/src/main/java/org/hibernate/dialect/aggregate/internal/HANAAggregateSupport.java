@@ -104,13 +104,13 @@ public class HANAAggregateSupport extends AggregateSupportImpl {
 						if ( SqlTypes.isNumericType( column.getJdbcMapping().getJdbcType().getDdlTypeCode() ) ) {
 							return template.replace(
 									placeholder,
-									"case json_value(" + jsonParentPartExpression + columnExpression + "') when 'true' then 1 when 'false' then 0 end"
+									"case json_value(" + jsonParentPartExpression + StringHelper.unquote( columnExpression ) + "') when 'true' then 1 when 'false' then 0 end"
 							);
 						}
 						else {
 							return template.replace(
 									placeholder,
-									"case json_value(" + jsonParentPartExpression + columnExpression + "') when 'true' then true when 'false' then false end"
+									"case json_value(" + jsonParentPartExpression + StringHelper.unquote( columnExpression ) + "') when 'true' then true when 'false' then false end"
 							);
 						}
 					case DATE:
@@ -126,7 +126,7 @@ public class HANAAggregateSupport extends AggregateSupportImpl {
 					case ZONED_DATE_TIME:
 						return template.replace(
 								placeholder,
-								"cast(json_value(" + jsonParentPartExpression + columnExpression + "') as " + getCastTypeName( column, typeConfiguration ) + ")"
+								"cast(json_value(" + jsonParentPartExpression + StringHelper.unquote( columnExpression ) + "') as " + getCastTypeName( column, typeConfiguration ) + ")"
 						);
 					case BINARY:
 					case VARBINARY:
@@ -135,26 +135,26 @@ public class HANAAggregateSupport extends AggregateSupportImpl {
 						// We encode binary data as hex, so we have to decode here
 						return template.replace(
 								placeholder,
-								"hextobin(json_value(" + jsonParentPartExpression + columnExpression + "' error on error))"
+								"hextobin(json_value(" + jsonParentPartExpression + StringHelper.unquote( columnExpression ) + "' error on error))"
 						);
 					case JSON:
 					case JSON_ARRAY:
 						return template.replace(
 								placeholder,
-								"json_query(" + jsonParentPartExpression + columnExpression + "' error on error)"
+								"json_query(" + jsonParentPartExpression + StringHelper.unquote( columnExpression ) + "' error on error)"
 						);
 					case UUID:
 						if ( SqlTypes.isBinaryType( column.getJdbcMapping().getJdbcType().getDdlTypeCode() ) ) {
 							return template.replace(
 									placeholder,
-									"hextobin(replace(json_value(" + jsonParentPartExpression + columnExpression + "'),'-',''))"
+									"hextobin(replace(json_value(" + jsonParentPartExpression + StringHelper.unquote( columnExpression ) + "'),'-',''))"
 							);
 						}
 						// Fall-through intended
 					default:
 						return template.replace(
 								placeholder,
-								"json_value(" + jsonParentPartExpression + columnExpression + "' returning " + jsonValueReturningType( getCastTypeName( column, typeConfiguration ), isCloud ) + " error on error)"
+								"json_value(" + jsonParentPartExpression + StringHelper.unquote( columnExpression ) + "' returning " + jsonValueReturningType( getCastTypeName( column, typeConfiguration ), isCloud ) + " error on error)"
 						);
 				}
 			case SQLXML:
@@ -185,7 +185,7 @@ public class HANAAggregateSupport extends AggregateSupportImpl {
 						// We encode binary data as hex, so we have to decode here
 						return template.replace(
 								placeholder,
-								caseExpression + "hextobin(xmlextractvalue(" + xmlParentPartExpression + columnExpression + "')) end"
+								caseExpression + "hextobin(xmlextractvalue(" + xmlParentPartExpression + StringHelper.unquote( columnExpression ) + "')) end"
 						);
 					case DATE:
 					case TIME:
@@ -201,12 +201,12 @@ public class HANAAggregateSupport extends AggregateSupportImpl {
 						// Cast from clob to varchar first
 						return template.replace(
 								placeholder,
-								caseExpression + "cast(cast(xmlextractvalue(" + xmlParentPartExpression + columnExpression + "') as varchar(36)) as " + xmlValueReturningType( column, getCastTypeName( column, typeConfiguration ), isCloud ) + ") end"
+								caseExpression + "cast(cast(xmlextractvalue(" + xmlParentPartExpression + StringHelper.unquote( columnExpression ) + "') as varchar(36)) as " + xmlValueReturningType( column, getCastTypeName( column, typeConfiguration ), isCloud ) + ") end"
 						);
 					case SQLXML:
 						return template.replace(
 								placeholder,
-								caseExpression + XML_EXTRACT_READ_INVOCATION_START + xmlParentPartExpression + columnExpression + XML_EXTRACT_READ_END
+								caseExpression + XML_EXTRACT_READ_INVOCATION_START + xmlParentPartExpression + StringHelper.unquote( columnExpression ) + XML_EXTRACT_READ_END
 						);
 					case XML_ARRAY:
 						if ( typeConfiguration.getCurrentBaseSqlTypeIndicators().isXmlFormatMapperLegacyFormatEnabled() ) {
@@ -215,21 +215,21 @@ public class HANAAggregateSupport extends AggregateSupportImpl {
 						else {
 							return template.replace(
 									placeholder,
-									caseExpression + "'<Collection>'||xmlextract(" + xmlParentPartExpression + columnExpression + "/*')||'</Collection>' end"
+									caseExpression + "'<Collection>'||xmlextract(" + xmlParentPartExpression + StringHelper.unquote( columnExpression ) + "/*')||'</Collection>' end"
 							);
 						}
 					case UUID:
 						if ( SqlTypes.isBinaryType( column.getJdbcMapping().getJdbcType().getDdlTypeCode() ) ) {
 							return template.replace(
 									placeholder,
-									caseExpression + "hextobin(replace(xmlextractvalue(" + xmlParentPartExpression + columnExpression + "'),'-','')) end"
+									caseExpression + "hextobin(replace(xmlextractvalue(" + xmlParentPartExpression + StringHelper.unquote( columnExpression ) + "'),'-','')) end"
 							);
 						}
 						// Fall-through intended
 					default:
 						return template.replace(
 								placeholder,
-								caseExpression + "cast(xmlextractvalue(" + xmlParentPartExpression + columnExpression + "') as " + xmlValueReturningType( column, getCastTypeName( column, typeConfiguration ), isCloud ) + ") end"
+								caseExpression + "cast(xmlextractvalue(" + xmlParentPartExpression + StringHelper.unquote( columnExpression ) + "') as " + xmlValueReturningType( column, getCastTypeName( column, typeConfiguration ), isCloud ) + ") end"
 						);
 				}
 		}

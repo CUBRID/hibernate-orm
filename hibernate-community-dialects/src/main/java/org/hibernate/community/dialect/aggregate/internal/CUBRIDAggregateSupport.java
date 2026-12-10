@@ -87,7 +87,7 @@ public final class CUBRIDAggregateSupport extends StandardAggregateSupport {
 	}
 
 	private static String queryExpression(String aggregateParentReadExpression, String columnExpression) {
-		return "nullif(json_extract(" + aggregateParentReadExpression + ",'$." + columnExpression + "'),cast('null' as json))";
+		return "nullif(json_extract(" + aggregateParentReadExpression + ",'$." + StringHelper.unquote( columnExpression ) + "'),cast('null' as json))";
 	}
 
 	/// Renders a value so that CUBRID's JSON functions accept it.

@@ -74,7 +74,7 @@ public class PostgreSQLAggregateSupport extends AggregateSupportImpl {
 					case JSON_ARRAY:
 						return template.replace(
 								placeholder,
-								aggregateParentReadExpression + "->'" + columnExpression + "'"
+								aggregateParentReadExpression + "->'" + StringHelper.unquote( columnExpression ) + "'"
 						);
 					case BINARY:
 					case VARBINARY:
@@ -82,7 +82,7 @@ public class PostgreSQLAggregateSupport extends AggregateSupportImpl {
 						// We encode binary data as hex, so we have to decode here
 						return template.replace(
 								placeholder,
-								"decode(" + aggregateParentReadExpression + "->>'" + columnExpression + "','hex')"
+								"decode(" + aggregateParentReadExpression + "->>'" + StringHelper.unquote( columnExpression ) + "','hex')"
 						);
 					case ARRAY:
 						final BasicPluralType<?, ?> pluralType = (BasicPluralType<?, ?>) column.getJdbcMapping();
@@ -99,7 +99,7 @@ public class PostgreSQLAggregateSupport extends AggregateSupportImpl {
 								// because casting a jsonb[] to text[] will not omit the quotes of the jsonb text values
 								return template.replace(
 										placeholder,
-										"cast(array(select jsonb_array_elements(" + aggregateParentReadExpression + "->'" + columnExpression + "')) as " + getCastTypeName( column, typeConfiguration ) + ')'
+										"cast(array(select jsonb_array_elements(" + aggregateParentReadExpression + "->'" + StringHelper.unquote( columnExpression ) + "')) as " + getCastTypeName( column, typeConfiguration ) + ')'
 								);
 							case BINARY:
 							case VARBINARY:
@@ -107,18 +107,18 @@ public class PostgreSQLAggregateSupport extends AggregateSupportImpl {
 								// We encode binary data as hex, so we have to decode here
 								return template.replace(
 										placeholder,
-										"array(select decode(jsonb_array_elements_text(" + aggregateParentReadExpression + "->'" + columnExpression + "'),'hex'))"
+										"array(select decode(jsonb_array_elements_text(" + aggregateParentReadExpression + "->'" + StringHelper.unquote( columnExpression ) + "'),'hex'))"
 								);
 							default:
 								return template.replace(
 										placeholder,
-										"cast(array(select jsonb_array_elements_text(" + aggregateParentReadExpression + "->'" + columnExpression + "')) as " + getCastTypeName( column, typeConfiguration ) + ')'
+										"cast(array(select jsonb_array_elements_text(" + aggregateParentReadExpression + "->'" + StringHelper.unquote( columnExpression ) + "')) as " + getCastTypeName( column, typeConfiguration ) + ')'
 								);
 						}
 					default:
 						return template.replace(
 								placeholder,
-								"cast(" + aggregateParentReadExpression + "->>'" + columnExpression + "' as " + getCastTypeName( column, typeConfiguration ) + ')'
+								"cast(" + aggregateParentReadExpression + "->>'" + StringHelper.unquote( columnExpression ) + "' as " + getCastTypeName( column, typeConfiguration ) + ')'
 						);
 				}
 			case XML_ARRAY:
@@ -127,7 +127,7 @@ public class PostgreSQLAggregateSupport extends AggregateSupportImpl {
 					case SQLXML:
 						return template.replace(
 								placeholder,
-								XML_EXTRACT_START + xmlExtractArguments( aggregateParentReadExpression, columnExpression + "/*" ) + XML_EXTRACT_END
+								XML_EXTRACT_START + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) + "/*" ) + XML_EXTRACT_END
 						);
 					case XML_ARRAY:
 						if ( typeConfiguration.getCurrentBaseSqlTypeIndicators().isXmlFormatMapperLegacyFormatEnabled() ) {
@@ -136,7 +136,7 @@ public class PostgreSQLAggregateSupport extends AggregateSupportImpl {
 						else {
 							return template.replace(
 									placeholder,
-									"xmlelement(name \"Collection\",(select xmlagg(t.v order by t.i) from xmltable(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression + "/*" ) + " columns v xml path '.', i for ordinality)t))"
+									"xmlelement(name \"Collection\",(select xmlagg(t.v order by t.i) from xmltable(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) + "/*" ) + " columns v xml path '.', i for ordinality)t))"
 							);
 						}
 					case BINARY:
@@ -145,14 +145,14 @@ public class PostgreSQLAggregateSupport extends AggregateSupportImpl {
 						// We encode binary data as hex, so we have to decode here
 						return template.replace(
 								placeholder,
-								"decode((select t.v from xmltable(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression )+ " columns v text path '.') t),'hex')"
+								"decode((select t.v from xmltable(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) )+ " columns v text path '.') t),'hex')"
 						);
 					case ARRAY:
 						throw new UnsupportedOperationException( "Transforming XML_ARRAY to native arrays is not supported on PostgreSQL!" );
 					default:
 						return template.replace(
 								placeholder,
-								"(select t.v from xmltable(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression ) + " columns v " + getCastTypeName( column, typeConfiguration ) + " path '.') t)"
+								"(select t.v from xmltable(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) ) + " columns v " + getCastTypeName( column, typeConfiguration ) + " path '.') t)"
 						);
 				}
 			case STRUCT:

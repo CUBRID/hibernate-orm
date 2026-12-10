@@ -100,20 +100,20 @@ public class DB2AggregateSupport extends AggregateSupportImpl implements Aggrega
 						if ( SqlTypes.isNumericType( column.getJdbcMapping().getJdbcType().getDdlTypeCode() ) ) {
 							return template.replace(
 									placeholder,
-									"decode(json_value(" + parentPartExpression + columnExpression + "'),'true',1,'false',0)"
+									"decode(json_value(" + parentPartExpression + StringHelper.unquote( columnExpression ) + "'),'true',1,'false',0)"
 							);
 						}
 						else {
 							return template.replace(
 									placeholder,
-									"decode(json_value(" + parentPartExpression + columnExpression + "'),'true',true,'false',false)"
+									"decode(json_value(" + parentPartExpression + StringHelper.unquote( columnExpression ) + "'),'true',true,'false',false)"
 							);
 						}
 					case TIMESTAMP_WITH_TIMEZONE:
 					case TIMESTAMP_UTC:
 						return template.replace(
 								placeholder,
-								"cast(trim(trailing 'Z' from json_value(" + parentPartExpression + columnExpression + "' returning varchar(35))) as " + getCastTypeName( column, typeConfiguration ) + ")"
+								"cast(trim(trailing 'Z' from json_value(" + parentPartExpression + StringHelper.unquote( columnExpression ) + "' returning varchar(35))) as " + getCastTypeName( column, typeConfiguration ) + ")"
 						);
 					case BINARY:
 					case VARBINARY:
@@ -122,23 +122,23 @@ public class DB2AggregateSupport extends AggregateSupportImpl implements Aggrega
 						// We encode binary data as hex, so we have to decode here
 						return template.replace(
 								placeholder,
-								"hextoraw(json_value(" + parentPartExpression + columnExpression + "'))"
+								"hextoraw(json_value(" + parentPartExpression + StringHelper.unquote( columnExpression ) + "'))"
 						);
 					case UUID:
 						return template.replace(
 								placeholder,
-								"hextoraw(replace(json_value(" + parentPartExpression + columnExpression + "'),'-',''))"
+								"hextoraw(replace(json_value(" + parentPartExpression + StringHelper.unquote( columnExpression ) + "'),'-',''))"
 						);
 					case JSON:
 					case JSON_ARRAY:
 						return template.replace(
 								placeholder,
-								"json_query(" + parentPartExpression + columnExpression + "')"
+								"json_query(" + parentPartExpression + StringHelper.unquote( columnExpression ) + "')"
 						);
 					default:
 						return template.replace(
 								placeholder,
-								"json_value(" + parentPartExpression + columnExpression + "' returning " + getCastTypeName( column, typeConfiguration ) + ")"
+								"json_value(" + parentPartExpression + StringHelper.unquote( columnExpression ) + "' returning " + getCastTypeName( column, typeConfiguration ) + ")"
 						);
 				}
 			case SQLXML:
@@ -148,13 +148,13 @@ public class DB2AggregateSupport extends AggregateSupportImpl implements Aggrega
 						if ( SqlTypes.isNumericType( column.getJdbcMapping().getJdbcType().getDdlTypeCode() ) ) {
 							return template.replace(
 									placeholder,
-									"decode(xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression ) + ") as varchar(5)),'true',1,'false',0)"
+									"decode(xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) ) + ") as varchar(5)),'true',1,'false',0)"
 							);
 						}
 						else {
 							return template.replace(
 									placeholder,
-									"decode(xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression ) + ") as varchar(5)),'true',true,'false',false)"
+									"decode(xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) ) + ") as varchar(5)),'true',true,'false',false)"
 							);
 						}
 					case BINARY:
@@ -164,18 +164,18 @@ public class DB2AggregateSupport extends AggregateSupportImpl implements Aggrega
 						// We encode binary data as hex, so we have to decode here
 						return template.replace(
 								placeholder,
-								"hextoraw(xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression ) + ") as clob))"
+								"hextoraw(xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) ) + ") as clob))"
 						);
 					case TIMESTAMP_WITH_TIMEZONE:
 					case TIMESTAMP_UTC:
 						return template.replace(
 								placeholder,
-								"cast(replace(trim(trailing 'Z' from xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression ) + ") as varchar(35))),'T',' ') as " + getCastTypeName( column, typeConfiguration ) + ")"
+								"cast(replace(trim(trailing 'Z' from xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) ) + ") as varchar(35))),'T',' ') as " + getCastTypeName( column, typeConfiguration ) + ")"
 						);
 					case SQLXML:
 						return template.replace(
 								placeholder,
-								XML_EXTRACT_START + xmlExtractArguments( aggregateParentReadExpression, columnExpression + "/*" ) + "))"
+								XML_EXTRACT_START + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) + "/*" ) + "))"
 						);
 					case XML_ARRAY:
 						if ( typeConfiguration.getCurrentBaseSqlTypeIndicators().isXmlFormatMapperLegacyFormatEnabled() ) {
@@ -184,21 +184,21 @@ public class DB2AggregateSupport extends AggregateSupportImpl implements Aggrega
 						else {
 							return template.replace(
 									placeholder,
-									"xmlelement(name \"Collection\",xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression + "/*" ) + "))"
+									"xmlelement(name \"Collection\",xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) + "/*" ) + "))"
 							);
 						}
 					case UUID:
 						if ( SqlTypes.isBinaryType( column.getJdbcMapping().getJdbcType().getDdlTypeCode() ) ) {
 							return template.replace(
 									placeholder,
-									"hextoraw(replace(xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression ) + ") as varchar(36)),'-',''))"
+									"hextoraw(replace(xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) ) + ") as varchar(36)),'-',''))"
 							);
 						}
 						// Fall-through intended
 					default:
 						return template.replace(
 								placeholder,
-								"xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, columnExpression ) + ") as " + getCastTypeName( column, typeConfiguration ) + ")"
+								"xmlcast(xmlquery(" + xmlExtractArguments( aggregateParentReadExpression, StringHelper.unquote( columnExpression ) ) + ") as " + getCastTypeName( column, typeConfiguration ) + ")"
 						);
 				}
 			case STRUCT:

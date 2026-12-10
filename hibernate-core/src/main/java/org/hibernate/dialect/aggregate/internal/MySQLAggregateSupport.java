@@ -165,10 +165,10 @@ public class MySQLAggregateSupport extends AggregateSupportImpl {
 
 	private String queryExpression(String aggregateParentReadExpression, String columnExpression) {
 		if ( jsonType ) {
-			return "nullif(json_extract(" + aggregateParentReadExpression + ",'$." + columnExpression + "'),cast('null' as json))";
+			return "nullif(json_extract(" + aggregateParentReadExpression + ",'$." + StringHelper.unquote( columnExpression ) + "'),cast('null' as json))";
 		}
 		else {
-			return "nullif(json_extract(" + aggregateParentReadExpression + ",'$." + columnExpression + "'),'null')";
+			return "nullif(json_extract(" + aggregateParentReadExpression + ",'$." + StringHelper.unquote( columnExpression ) + "'),'null')";
 		}
 	}
 
