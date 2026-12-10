@@ -233,6 +233,11 @@ public class SpannerPostgreSQLDialect extends PostgreSQLDialect implements Curre
 			ConnectionLockTimeoutStrategy.NONE
 	) {
 		@Override
+		public boolean canLockRowsOfLimitedDerivedTable() {
+			return true;
+		}
+
+		@Override
 		public org.hibernate.dialect.lock.spi.TransactionConcurrencyResolver getTransactionConcurrencyResolver() {
 			return new org.hibernate.dialect.lock.internal.SpannerTransactionConcurrencyResolver( true, true );
 		}
@@ -828,6 +833,15 @@ public class SpannerPostgreSQLDialect extends PostgreSQLDialect implements Curre
 	@SPI({ IMPLEMENT, SUPPLY })
 	public org.hibernate.dialect.schema.spi.SchemaCommentSupport getSchemaCommentSupport() {
 		return org.hibernate.dialect.schema.spi.SchemaCommentSupports.sqlComment();
+	}
+
+	@Override
+	@SPI({ USE, IMPLEMENT })
+	public boolean supportsOnDeleteAction(org.hibernate.annotations.OnDeleteAction action) {
+		return switch ( action ) {
+			case NO_ACTION, CASCADE, SET_NULL -> true;
+			case RESTRICT, SET_DEFAULT -> false;
+		};
 	}
 
 	@Override

@@ -10,7 +10,6 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
-import org.hibernate.Internal;
 import org.hibernate.metamodel.model.domain.BagPersistentAttribute;
 import org.hibernate.metamodel.model.domain.EntityDomainType;
 import org.hibernate.metamodel.model.domain.ListPersistentAttribute;
@@ -252,25 +251,23 @@ public abstract class AbstractSqmFrom<O,T> extends AbstractSqmPath<T> implements
 		findRoot().addOrderedJoin( join );
 	}
 
-	@Internal
-	public void removeLeftFetchJoins() {
-		final var joins = this.joins;
-		if ( joins != null ) {
-			for ( var join : new ArrayList<>( joins ) ) {
-				if ( join instanceof SqmAttributeJoin<T, ?> attributeJoin
-						&& attributeJoin.isFetched() ) {
-					if ( join.getSqmJoinType() == SqmJoinType.LEFT ) {
-						joins.remove( join );
-						final var orderedJoins = findRoot().getOrderedJoins();
-						if ( orderedJoins != null ) {
-							orderedJoins.remove( join );
-						}
-					}
-					else {
-						attributeJoin.clearFetched();
-					}
-				}
+	@Override
+	public void removeSqmJoin(@Nonnull SqmJoin<T, ?> join) {
+		if ( joins != null && joins.remove( join ) ) {
+			final var orderedJoins = findRoot().getOrderedJoins();
+			if ( orderedJoins != null ) {
+				removeOrderedJoins( join, orderedJoins );
 			}
+		}
+	}
+
+	private static void removeOrderedJoins(SqmFrom<?, ?> from, List<SqmJoin<?, ?>> orderedJoins) {
+		orderedJoins.remove( from );
+		for ( var join : from.getSqmJoins() ) {
+			removeOrderedJoins( join, orderedJoins );
+		}
+		for ( var treat : from.getSqmTreats() ) {
+			removeOrderedJoins( treat, orderedJoins );
 		}
 	}
 
@@ -285,6 +282,16 @@ public abstract class AbstractSqmFrom<O,T> extends AbstractSqmPath<T> implements
 	@Nonnull
 	public List<SqmTreatedFrom<O, T, ?>> getSqmTreats() {
 		return treats == null ? emptyList() : treats;
+	}
+
+	@Override
+	public void removeSqmTreat(@Nonnull SqmTreatedFrom<O, T, ?> treat) {
+		if ( treats != null && treats.remove( treat ) ) {
+			final var orderedJoins = findRoot().getOrderedJoins();
+			if ( orderedJoins != null ) {
+				removeOrderedJoins( treat, orderedJoins );
+			}
+		}
 	}
 
 	protected <S extends T> @Nullable SqmTreatedFrom<O,T,S> findTreat(

@@ -23,7 +23,6 @@ import org.hibernate.Locking;
 import org.hibernate.ScrollMode;
 import org.hibernate.ScrollableResults;
 import org.hibernate.UnknownProfileException;
-import org.hibernate.dialect.function.spi.WindowFunctionSupport;
 import org.hibernate.engine.spi.LoadQueryInfluencers;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 import org.hibernate.graph.GraphSemantic;
@@ -32,7 +31,6 @@ import org.hibernate.internal.StatelessLocking;
 import org.hibernate.internal.scrollable.EmptyScrollableResults;
 import org.hibernate.internal.scrollable.ListScrollableResults;
 import org.hibernate.internal.util.OptionsHelper;
-import org.hibernate.internal.util.collections.IdentitySet;
 import org.hibernate.metamodel.model.domain.PluralPersistentAttribute;
 import org.hibernate.metamodel.spi.MappingMetamodelImplementor;
 import org.hibernate.query.IllegalMutationQueryException;
@@ -63,6 +61,7 @@ import org.hibernate.query.spi.QueryParameterBindings;
 import org.hibernate.query.spi.SelectQueryPlan;
 import org.hibernate.query.spi.SelectionQueryImplementor;
 import org.hibernate.query.sqm.spi.SqmQuerySource;
+import org.hibernate.query.sqm.internal.CollectionFetchPaginationHelper;
 import org.hibernate.query.sqm.internal.AppliedFetchProfiles;
 import org.hibernate.query.sqm.internal.AggregatedSelectQueryPlanImpl;
 import org.hibernate.query.sqm.internal.ConcreteSqmSelectQueryPlan;
@@ -79,8 +78,6 @@ import org.hibernate.query.sqm.tree.spi.expression.SqmParameter;
 import org.hibernate.query.sqm.tree.spi.from.SqmAttributeJoin;
 import org.hibernate.query.sqm.tree.spi.from.SqmFrom;
 import org.hibernate.query.sqm.tree.spi.from.SqmRoot;
-import org.hibernate.query.sqm.tree.spi.select.SqmQueryGroup;
-import org.hibernate.query.sqm.tree.spi.select.SqmQuerySpec;
 import org.hibernate.query.sqm.tree.spi.select.SqmSelectStatement;
 import org.hibernate.sql.results.internal.TupleMetadata;
 import org.hibernate.sql.results.spi.SingleResultConsumer;
@@ -98,7 +95,6 @@ import java.util.function.BooleanSupplier;
 import static java.lang.Boolean.TRUE;
 import static org.hibernate.Timeouts.WAIT_FOREVER_MILLI;
 import static org.hibernate.cfg.QuerySettings.FAIL_ON_PAGINATION_OVER_COLLECTION_FETCH;
-import static org.hibernate.dialect.sql.ast.spi.SubquerySupport.Feature.OFFSET;
 import static org.hibernate.query.KeyedPage.KeyInterpretation.KEY_OF_FIRST_ON_NEXT_PAGE;
 import static org.hibernate.query.internal.QueryLogging.QUERY_MESSAGE_LOGGER;
 import static org.hibernate.query.common.FetchClauseType.PERCENT_ONLY;
@@ -110,11 +106,9 @@ import static org.hibernate.query.internal.QueryHelper.buildTupleMetadata;
 import static org.hibernate.query.internal.QueryHelper.determineResultType;
 import static org.hibernate.query.internal.SqlOmittingQueryOptions.omitSqlQueryOptions;
 import static org.hibernate.query.sqm.internal.AppliedGraphs.containsCollectionFetches;
-import static org.hibernate.query.sqm.internal.AppliedGraphs.fetchesCollection;
 import static org.hibernate.query.sqm.internal.SqmInterpretationsKey.createInterpretationsKey;
 import static org.hibernate.query.sqm.internal.SqmUtil.validateCriteriaQuery;
-import static org.hibernate.query.sqm.sql.internal.CollectionFetchPaginationQueryTransformer.canNumberQueryRows;
-import static org.hibernate.query.sqm.sql.internal.CollectionFetchPaginationQueryTransformer.isBag;
+import static org.hibernate.query.sqm.sql.spi.BaseSqmToSqlAstConverter.identifiesFetchedRows;
 import static org.hibernate.query.sqm.tree.spi.SqmCopyContext.noParamCopyContext;
 import static org.hibernate.query.sqm.tree.spi.SqmCopyContext.simpleContext;
 
@@ -994,7 +988,6 @@ public class SelectionQueryImpl<R>
 						|| containsCollectionFetches( queryOptions )
 						|| hasLimit && hasCollectionFetchesViaFetchProfiles();
 		final boolean limitInMemory = shouldApplyLimitInMemory( statement, queryOptions );
-		final boolean needsDistinct = needsDistinct( containsCollectionFetches, hasLimit, statement );
 		final boolean paginationInSql =
 				hasLimit && containsCollectionFetches && !limitInMemory && isPaginationPushedToDerivedTable();
 		final boolean applyLimitInMemory =
@@ -1008,9 +1001,9 @@ public class SelectionQueryImpl<R>
 								limitInMemory,
 								paginationInSql
 						) );
-		return needsDistinct
-				? handleDistinct( applyLimitInMemory, statement, list )
-				: applyLimitInMemory ? this.handleDistinct( true, statement, list ) : list;
+		// The results of a distinct query which fetches a collection were already
+		// made distinct when its rows were read, before any result was transformed
+		return applyLimitInMemory ? applyLimitInMemory( statement, list ) : list;
 	}
 
 	@Override
@@ -1028,14 +1021,21 @@ public class SelectionQueryImpl<R>
 			return EmptyScrollableResults.instance();
 		}
 		final boolean hasLimit = hasLimit( statement, queryOptions );
+		final boolean distinct = statement.usesDistinct();
 		final boolean containsCollectionFetches =
 				statement.containsCollectionFetches()
 						|| containsCollectionFetches( queryOptions )
-						|| hasLimit && hasCollectionFetchesViaFetchProfiles();
-		final var results = resolveQueryPlan().performScroll(
-				scrollMode,
-				scrollExecutionContext( statement, hasLimit, containsCollectionFetches )
-		);
+						|| ( hasLimit || distinct ) && hasCollectionFetchesViaFetchProfiles();
+		// The results of a distinct query which fetches a collection, and whose rows
+		// may repeat an entity it selects, are made distinct in memory, which a scroll
+		// over its rows can't do
+		final var results =
+				distinct && containsCollectionFetches && identifiesFetchedRows( statement )
+						? null
+						: resolveQueryPlan().performScroll(
+								scrollMode,
+								scrollExecutionContext( statement, hasLimit, containsCollectionFetches )
+						);
 		// Use list execution so pagination, transformations, and duplicate handling
 		// are identical to getResultList(), including for tuple and set queries.
 		if ( results != null ) {
@@ -1361,11 +1361,6 @@ public class SelectionQueryImpl<R>
 		}
 	}
 
-	protected boolean needsDistinct(boolean containsCollectionFetches, boolean hasLimit, SqmSelectStatement<?> sqmStatement) {
-		return containsCollectionFetches
-			&& ( hasLimit || sqmStatement.usesDistinct() || hasAppliedGraph( getQueryOptions() ) );
-	}
-
 	protected static boolean hasAppliedGraph(MutableQueryOptions queryOptions) {
 		final var appliedGraph = queryOptions.getAppliedGraph();
 		return appliedGraph != null && appliedGraph.getSemantic() != null;
@@ -1470,47 +1465,22 @@ public class SelectionQueryImpl<R>
 	 * The pagination is pushed down into a derived table over the root entity by
 	 * {@code BaseSqmToSqlAstConverter}'s
 	 * {@code CollectionFetchPaginationQueryTransformer}, so the in-memory slice
-	 * after execution is unnecessary and no warning needs to be logged. These
-	 * conditions must stay in sync with the transformer's preconditions.
+	 * after execution is unnecessary and no warning needs to be logged. The SQM
+	 * and dialect conditions are shared with the converter; fetch availability
+	 * is checked here.
 	 */
 	protected boolean isPaginationPushedToDerivedTable() {
-		if ( getQueryOptions().isLimitInMemoryEnabled() == TRUE ) {
-			return false;
-		}
 		final var sessionFactory = getSessionFactory();
-		if ( !sessionFactory.getJdbcServices().getDialect().getSubquerySupport().supports( OFFSET ) ) {
-			return false;
-		}
 		final var queryPart = getSqmStatement().getQueryPart();
-		final boolean setOperation = !( queryPart instanceof SqmQuerySpec<?> );
-		if ( setOperation
-				&& !( queryPart instanceof SqmQueryGroup<?> queryGroup
-						&& BaseSqmToSqlAstConverter.canPaginateInDerivedTable(
-								queryGroup,
-								sessionFactory.getJdbcServices().getDialect()
-						) ) ) {
-			// The derived table is then over the set operation itself, which
-			// requires that every operand selects just the same root entity
+		if ( getQueryOptions().isLimitInMemoryEnabled() == TRUE
+				|| !CollectionFetchPaginationHelper.isEligibleForDerivedTable(
+						queryPart,
+						sessionFactory.getJdbcServices().getDialect()
+				) ) {
 			return false;
 		}
-		final var spec = queryPart.getFirstQuerySpec();
-		final var roots = spec.getFromClause().getRoots();
+		final var roots = queryPart.getFirstQuerySpec().getFromClause().getRoots();
 		if ( roots.isEmpty() ) {
-			return false;
-		}
-		// "fetch first N percent rows" pushed into the inner derived table needs
-		// either native PERCENT support in a subquery or window-function-based
-		// emulation; HSQLDB has neither. Mirror the converter's bail.
-		final var fetchClauseType = queryPart.getFetchClauseType();
-		if ( fetchClauseType == PERCENT_ONLY || fetchClauseType == PERCENT_WITH_TIES ) {
-			final var dialect = sessionFactory.getJdbcServices().getDialect();
-			if ( !dialect.getFetchClauseSupport().supports( PERCENT_ONLY )
-					&& !dialect.getWindowFunctionSupport()
-							.supports( WindowFunctionSupport.Feature.WINDOW_FUNCTIONS ) ) {
-				return false;
-			}
-		}
-		if ( BaseSqmToSqlAstConverter.ordersByPluralFetchBeforeOwner( spec ) ) {
 			return false;
 		}
 		// The transformer only rewrites when at least one root contributes a
@@ -1520,19 +1490,17 @@ public class SelectionQueryImpl<R>
 		// the in-memory fallback here too, the query silently returns unpaginated
 		// results. Match the converter's preconditions.
 		final boolean fetchedByGraphOrProfile =
-				!setOperation && hasCollectionFetchesViaGraphOrProfile( roots, sessionFactory.getMappingMetamodel() );
-		if ( fetchedByGraphOrProfile && !canNumberQueryRows( sessionFactory )
-				&& joinsFetchedBag( roots, sessionFactory.getMappingMetamodel() ) ) {
-			// A collection which the query joins is fetched through a join of its
-			// own, outside the derived table, whose rows are then numbered so that
-			// just one row of the query contributes the elements of the collection.
-			// Without any way to number the rows, a bag would hold each element once
-			// for each row, and so the join of the query is the join which fetches
-			// the bag, and the query is paginated in memory.
+				hasCollectionFetchesViaGraphOrProfile( roots, sessionFactory.getMappingMetamodel() );
+		if ( !hasAnyReachableFetchedPlural( roots, sessionFactory.getMappingMetamodel() )
+				&& !fetchedByGraphOrProfile ) {
 			return false;
 		}
-		return hasAnyReachableFetchedPlural( roots, sessionFactory.getMappingMetamodel() )
-			|| fetchedByGraphOrProfile;
+		// Mirror the converter: when the rows of the query must be identified, but
+		// its results are its distinct selections, the query is read in full, and
+		// paginated in memory
+		final var statement = getSqmStatement();
+		return !BaseSqmToSqlAstConverter.identifiesFetchedRows( statement )
+			|| BaseSqmToSqlAstConverter.paginatesRowsInDerivedTable( statement );
 	}
 
 	private boolean hasCollectionFetchesViaGraphOrProfile(
@@ -1581,54 +1549,6 @@ public class SelectionQueryImpl<R>
 		return javaType != null && metamodel.findEntityDescriptor( javaType ) != null;
 	}
 
-	private boolean joinsFetchedBag(@Nonnull List<SqmRoot<?>> roots, @Nonnull MappingMetamodelImplementor metamodel) {
-		for ( var root : roots ) {
-			if ( joinsFetchedBag( root, metamodel ) ) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * Whether the query joins a bag which the entity graph also fetches. A fetch
-	 * profile is not examined so closely, and is taken to fetch any bag at all.
-	 */
-	private boolean joinsFetchedBag(@Nonnull SqmFrom<?, ?> from, @Nonnull MappingMetamodelImplementor metamodel) {
-		for ( var join : from.getSqmJoins() ) {
-			if ( join instanceof SqmAttributeJoin<?, ?> attributeJoin
-					&& !attributeJoin.isFetched()
-					&& attributeJoin.getAttribute() instanceof PluralPersistentAttribute<?, ?, ?> attribute
-					&& isMappedAsBag( from, attribute, metamodel )
-					&& ( fetchesCollection( getQueryOptions(), attribute ) || hasCollectionFetchesViaFetchProfiles() )
-					|| joinsFetchedBag( join, metamodel ) ) {
-				return true;
-			}
-		}
-		for ( var treat : from.getSqmTreats() ) {
-			if ( joinsFetchedBag( treat, metamodel ) ) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * A list with no order column is a bag, which only its mapping reveals. The
-	 * collection of an owner which is not an entity is taken to be a bag.
-	 */
-	private static boolean isMappedAsBag(
-			@Nonnull SqmFrom<?, ?> owner,
-			@Nonnull PluralPersistentAttribute<?, ?, ?> attribute,
-			@Nonnull MappingMetamodelImplementor metamodel) {
-		final var javaType = owner.getJavaType();
-		final var entity = javaType == null ? null : metamodel.findEntityDescriptor( javaType );
-		final var attributeMapping = entity == null ? null : entity.findAttributeMapping( attribute.getName() );
-		final var collection = attributeMapping == null ? null : attributeMapping.asPluralAttributeMapping();
-		return collection == null
-			|| isBag( collection.getMappedType().getCollectionSemantics().getCollectionClassification() );
-	}
-
 	private static boolean isFetchedPluralJoin(@Nonnull SqmFrom<?, ?> join) {
 		return join instanceof SqmAttributeJoin<?, ?> attributeJoin
 			&& attributeJoin.isFetched()
@@ -1652,22 +1572,14 @@ public class SelectionQueryImpl<R>
 		return false;
 	}
 
-	private List<R> handleDistinct(boolean applyLimit, SqmSelectStatement<?> statement, List<R> list) {
-		// NOTE: 'firstRow' is zero-based
-		final int first = applyLimit ? first( true, statement ) : 0;
-		final int max = applyLimit ? max( true, statement, list ) : -1;
-		final List<R> distinctList = new ArrayList<>( list.size() );
-		final IdentitySet<Object> distinction = new IdentitySet<>( list.size() );
-		int distinctCount = 0;
-		for ( final R result : list ) {
-			if ( max >= 0 && distinctList.size() >= max ) {
-				break;
-			}
-			if ( distinction.add( result ) && distinctCount++ >= first ) {
-				distinctList.add( result );
-			}
-		}
-		return distinctList;
+	/// The page of the given results of the query, which were read in full.
+	private List<R> applyLimitInMemory(SqmSelectStatement<?> statement, List<R> list) {
+		// NOTE: 'first' is zero-based
+		final int first = first( true, statement );
+		final int max = max( true, statement, list );
+		final int from = Math.min( first, list.size() );
+		final int to = max < 0 ? list.size() : (int) Math.min( (long) from + max, list.size() );
+		return new ArrayList<>( list.subList( from, to ) );
 	}
 
 	private <T> void setBindValues(QueryParameter<?> parameter, QueryParameterBinding<T> binding) {
