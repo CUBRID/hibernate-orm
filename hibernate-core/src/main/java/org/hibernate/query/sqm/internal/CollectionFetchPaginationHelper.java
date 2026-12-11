@@ -26,9 +26,9 @@ import org.hibernate.query.sqm.tree.spi.select.SqmQuerySpec;
 
 import static org.hibernate.dialect.sql.ast.spi.SubquerySupport.Feature.OFFSET;
 
-/// The SQM and dialect conditions shared by query execution and SQL conversion
-/// when deciding whether collection fetches may be paginated in a derived table.
-/// SQL table groups and applied graphs or profiles are checked by the callers.
+/// The SQM and dialect conditions for paginating collection fetches in a derived
+/// table. SQL conversion checks these conditions against the resolved fetches
+/// before preparing the rewrite.
 public final class CollectionFetchPaginationHelper {
 	private CollectionFetchPaginationHelper() {
 	}
@@ -38,7 +38,13 @@ public final class CollectionFetchPaginationHelper {
 			&& ( !isPercentFetch( queryPart ) || canRenderPercentFetchInSubquery( dialect ) )
 			&& ( queryPart instanceof SqmQueryGroup<?> group
 					? canPaginateQueryGroup( group, dialect )
-					: !ordersByPluralFetchBeforeOwner( queryPart.getFirstQuerySpec() ) );
+					: canPaginateInDerivedTable( queryPart.getFirstQuerySpec() ) );
+	}
+
+	/// Whether the pagination of a query which fetches collections can be pushed
+	/// into a derived table which holds the query without its fetched collections.
+	private static boolean canPaginateInDerivedTable(@Nonnull SqmQuerySpec<?> querySpec) {
+		return !ordersByPluralFetchBeforeOwner( querySpec );
 	}
 
 	/// Whether the pagination of a set operation whose operands fetch collections
@@ -50,37 +56,54 @@ public final class CollectionFetchPaginationHelper {
 	/// may only differ for a join which itself fetches a collection.
 	private static boolean canPaginateQueryGroup(@Nonnull SqmQueryGroup<?> queryGroup, @Nonnull Dialect dialect) {
 		return dialect.getSetOperationSupport().supports( SetOperationSupport.Capability.UNION_IN_SUBQUERY )
-			&& canPaginateInDerivedTable( queryGroup, queryGroup.getFirstQuerySpec() );
+			&& getUnsupportedOperandsReason( queryGroup ) == null;
 	}
 
-	private static boolean canPaginateInDerivedTable(
+	/// Why the operands of the given set operation, which fetch collections,
+	/// can't be gathered in a derived table over the rows of the root entity,
+	/// with the fetched collections joined outside it, or `null` if they can.
+	///
+	/// @see #canPaginateQueryGroup
+	public static @Nullable String getUnsupportedOperandsReason(@Nonnull SqmQueryGroup<?> queryGroup) {
+		return getUnsupportedOperandsReason( queryGroup, queryGroup.getFirstQuerySpec() );
+	}
+
+	private static @Nullable String getUnsupportedOperandsReason(
 			@Nonnull SqmQueryGroup<?> queryGroup,
 			@Nonnull SqmQuerySpec<?> firstQuerySpec
 	) {
+		final var firstRoot = firstQuerySpec.getSelectedRoot();
+		if ( firstRoot == null ) {
+			return "an operand does not select just a root entity";
+		}
 		for ( var queryPart : queryGroup.getQueryParts() ) {
 			if ( queryPart.getOffsetExpression() != null
 					|| queryPart.getFetchExpression() != null
 					|| !queryPart.getSortSpecifications().isEmpty() ) {
-				return false;
+				return "an operand is ordered or limited";
 			}
 			else if ( queryPart instanceof SqmQueryGroup<?> nestedQueryGroup ) {
-				if ( !canPaginateInDerivedTable( nestedQueryGroup, firstQuerySpec ) ) {
-					return false;
+				final String reason = getUnsupportedOperandsReason( nestedQueryGroup, firstQuerySpec );
+				if ( reason != null ) {
+					return reason;
 				}
 			}
 			else {
 				final var querySpec = queryPart.getFirstQuerySpec();
-				if ( !querySpec.selectsSameRootAs( firstQuerySpec )
-						|| !hasSameJoinTypesBelowCollectionFetches(
-								firstQuerySpec.getFromClause().getRoots().get( 0 ),
-								querySpec.getFromClause().getRoots().get( 0 ),
-								false
-						) ) {
-					return false;
+				final var root = querySpec.getSelectedRoot();
+				if ( root == null ) {
+					return "an operand does not select just a root entity";
+				}
+				else if ( !root.getEntityName().equals( firstRoot.getEntityName() ) ) {
+					return "the operands select different entities";
+				}
+				else if ( !hasSameJoinTypesBelowCollectionFetches( firstRoot, root, false ) ) {
+					return "the operands use different types of join to fetch an association"
+							+ " of an element of a fetched collection";
 				}
 			}
 		}
-		return true;
+		return null;
 	}
 
 	/// The join which fetches a collection is moved to the outer query as it is in

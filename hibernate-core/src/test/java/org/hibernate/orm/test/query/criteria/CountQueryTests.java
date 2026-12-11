@@ -521,6 +521,14 @@ public class CountQueryTests {
 			"select distinct key(m) from ParentEntity p left join p.parentsByChild m",
 			"select element(p.children) from ParentEntity p",
 			"select element(p.children).parent from ParentEntity p",
+			"select element(p.children), element(p.children) from ParentEntity p",
+			"select element(p.children) from ParentEntity p where element(p.children).id = 1",
+			"select element(p.children).parent from ParentEntity p where element(p.children).id = 1",
+			"select element(p.children).parent from ParentEntity p where element(p.children).id < 0",
+			"select element(p.children) from ParentEntity p join p.children c",
+			"select element(p.children).parent from ParentEntity p join p.children c",
+			"select key(p.parentsByChild) from ParentEntity p",
+			"select key(p.parentsByChild).parent from ParentEntity p",
 			"select c.parent from ParentEntity p join p.children c",
 			"select key(m) from ParentEntity p join p.parentsByChild m",
 			"select value(m) from ParentEntity p join p.parentsByChild m",
@@ -530,6 +538,7 @@ public class CountQueryTests {
 	void collectionPartCounts(String hql, SessionFactoryScope scope) {
 		scope.inTransaction( session -> {
 			assertResultCount( session, hql );
+			assertExists( session, hql );
 			final var criteria = session.getCriteriaBuilder().createQuery( hql, Object[].class );
 			// The count query of each part of a collection can be rendered
 			assertTrue( ( (SqmSelectStatement<?>) criteria.createCountQuery() ).toHqlString().startsWith( "select count(*)" ) );
@@ -723,7 +732,7 @@ public class CountQueryTests {
 			"select c from ChildEntity c join fetch c.parent p join fetch p.children",
 			"select c from ChildEntity c left join fetch c.parent p left join fetch p.children",
 			"select c from ChildEntity c left join fetch c.parent p join fetch p.children",
-			"select p from ParentEntity p left join fetch p.children c join fetch c.parent",
+			"select p from ParentEntity p left join fetch p.children c left join fetch c.parent",
 			"select c, p from ChildEntity c join c.parent p join fetch p.children",
 			"select p, p.description from ParentEntity p join fetch p.children",
 			"select new list(p, p.description) from ParentEntity p join fetch p.children",
@@ -734,17 +743,19 @@ public class CountQueryTests {
 					+ "where exists (select c.id from ChildEntity c where c.parent = p group by c.id)",
 			"select p from ParentEntity p join fetch p.children c order by c.id",
 			"select p from ParentEntity p left join fetch p.children c order by p.id, c.id",
-			"select p from ParentEntity p join fetch p.children c where c.id > 0",
-			"select p, p.description from ParentEntity p join fetch p.children c where c.id > 0",
-			"select new list(p, p.description) from ParentEntity p left join fetch p.children c where c.id > 0 or p.id > 0",
-			"select p from ParentEntity p left join fetch p.children c where c.id > 0 or p.id > 0",
-			"select p, c from ParentEntity p left join fetch p.children c",
+			"select p from ParentEntity p join fetch p.children join p.children c where c.id > 0",
+			"select p, p.description from ParentEntity p join fetch p.children join p.children c where c.id > 0",
+			"select new list(p, p.description) from ParentEntity p left join fetch p.children left join p.children c where c.id > 0 or p.id > 0",
+			"select p from ParentEntity p left join fetch p.children left join p.children c where c.id > 0 or p.id > 0",
+			"select p, c from ParentEntity p left join p.children c left join fetch p.children",
 			"select p from ParentEntity p join fetch treat(p as SpecialParentEntity).children",
 			"select p from ParentEntity p left join fetch treat(p as SpecialParentEntity).children",
 			"select c from ChildEntity c left join fetch treat(c.parent as SpecialParentEntity) p",
 			"select c from ChildEntity c join fetch treat(c.parent as SpecialParentEntity) p"
 	} )
 	@Jira( "https://hibernate.atlassian.net/browse/HHH-21389" )
+	@Jira("https://hibernate.atlassian.net/browse/HHH-16596")
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21413")
 	void collectionFetchCounts(String hql, SessionFactoryScope scope) {
 		scope.inTransaction( session -> {
 			assertResultCount( session, hql );
@@ -836,11 +847,12 @@ public class CountQueryTests {
 			// the order by clause refers to the fetched collection
 			"select p from ParentEntity p left join fetch p.children c order by p.id, c.id offset 1 rows fetch next 10 rows only",
 			"select p from ParentEntity p left join fetch p.children c order by c.id, p.id fetch first 2 rows only",
-			// the where clause refers to the fetched collection
-			"select p from ParentEntity p left join fetch p.children c where c.id <> 2"
+			// the where clause refers to a separate join of the collection
+			"select p from ParentEntity p left join fetch p.children left join p.children c where c.id <> 2"
 	} )
 	@RequiresDialectFeature( feature = DialectFeatureChecks.SupportsOffsetInSubquery.class )
 	@Jira( "https://hibernate.atlassian.net/browse/HHH-21389" )
+	@Jira("https://hibernate.atlassian.net/browse/HHH-16596")
 	void limitedCollectionFetchCounts(String hql, SessionFactoryScope scope) {
 		scope.inTransaction( session -> {
 			assertResultCount( session, hql );
@@ -851,11 +863,12 @@ public class CountQueryTests {
 	@Test
 	@RequiresDialectFeature( feature = DialectFeatureChecks.SupportsOffsetInSubquery.class )
 	@Jira( "https://hibernate.atlassian.net/browse/HHH-21389" )
+	@Jira("https://hibernate.atlassian.net/browse/HHH-16596")
 	void limitedRestrictedCollectionFetchCount(SessionFactoryScope scope) {
-		// parent_1 is one result, for its two children whose id is not 2, and the
-		// limit applies to the results
+		// Distinct keeps parent_1 once despite its two matching children, and the
+		// separate fetch loads the complete collection.
 		final String hql =
-				"select p from ParentEntity p left join fetch p.children c where c.id <> 2"
+				"select distinct p from ParentEntity p left join fetch p.children left join p.children c where c.id <> 2"
 						+ " order by p.id fetch first 5 rows only";
 		scope.inTransaction( session -> {
 			assertEquals( 1, session.createSelectionQuery( hql, ParentEntity.class ).getResultCount() );

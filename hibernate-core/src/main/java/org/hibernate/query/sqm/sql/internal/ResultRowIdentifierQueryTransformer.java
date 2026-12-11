@@ -1,6 +1,7 @@
 package org.hibernate.query.sqm.sql.internal;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -9,6 +10,7 @@ import java.util.Set;
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 import org.hibernate.action.queue.spi.decompose.collection.CollectionMutationTarget;
+import org.hibernate.metamodel.mapping.EntityValuedModelPart;
 import org.hibernate.metamodel.mapping.ModelPart;
 import org.hibernate.metamodel.mapping.PluralAttributeMapping;
 import org.hibernate.metamodel.mapping.internal.ManyToManyCollectionPart;
@@ -81,24 +83,27 @@ public class ResultRowIdentifierQueryTransformer implements QueryTransformer {
 			@Nonnull List<SqmFrom<?, ?>> elementsOfRows,
 			@Nonnull FromClauseAccess fromClauseAccess,
 			@Nonnull MappingMetamodelImplementor metamodel) {
-		final List<RowElement> elements = new ArrayList<>( elementsOfRows.size() );
+		return create( elementsOfRows, List.of(), fromClauseAccess, metamodel );
+	}
+
+	/// A transformer which identifies the rows made up of the given elements of
+	/// the from clause, and of the given implicit joins of collections, which are
+	/// joins of the rows of the query, but not elements of its from clause, or
+	/// `null` if the rows can't be identified.
+	public static @Nullable ResultRowIdentifierQueryTransformer create(
+			@Nonnull List<SqmFrom<?, ?>> elementsOfRows,
+			@Nonnull Collection<PluralTableGroup> implicitJoins,
+			@Nonnull FromClauseAccess fromClauseAccess,
+			@Nonnull MappingMetamodelImplementor metamodel) {
+		final List<RowElement> elements = new ArrayList<>( elementsOfRows.size() + implicitJoins.size() );
 		String unidentifiedRowsReason = null;
 		for ( var element : elementsOfRows ) {
 			final var tableGroup = fromClauseAccess.findTableGroup( element.getNavigablePath() );
 			if ( tableGroup instanceof PluralTableGroup pluralTableGroup
 					&& !pluralTableGroup.getModelPart().getCollectionDescriptor().isOneToMany() ) {
-				// each row of the collection table is a row of the join
-				final var collection = pluralTableGroup.getModelPart();
-				final var key = collectionRowKey( collection );
-				if ( key != null ) {
-					elements.add( new RowElement( tableGroup, key ) );
-				}
-				else if ( unidentifiedRowsReason == null ) {
-					unidentifiedRowsReason =
-							isBag( collection.getCollectionDescriptor().getCollectionSemantics()
-									.getCollectionClassification() )
-									? "joins a collection which may hold an element more than once"
-									: "joins a collection whose index or element cannot be compared";
+				final String reason = addCollectionRow( pluralTableGroup, elements );
+				if ( unidentifiedRowsReason == null ) {
+					unidentifiedRowsReason = reason;
 				}
 			}
 			else {
@@ -117,7 +122,49 @@ public class ResultRowIdentifierQueryTransformer implements QueryTransformer {
 				elements.add( new RowElement( tableGroup, entity.getIdentifierMapping() ) );
 			}
 		}
+		for ( var implicitJoin : implicitJoins ) {
+			final var collection = implicitJoin.getModelPart();
+			if ( !collection.getCollectionDescriptor().isOneToMany() ) {
+				final String reason = addCollectionRow( implicitJoin, elements );
+				if ( unidentifiedRowsReason == null ) {
+					unidentifiedRowsReason = reason;
+				}
+			}
+			else if ( collection.getElementDescriptor() instanceof EntityValuedModelPart element ) {
+				// each element of the association is a row of the join
+				elements.add( new RowElement(
+						implicitJoin,
+						element.getEntityMappingType().getIdentifierMapping()
+				) );
+			}
+			else {
+				return null;
+			}
+		}
 		return new ResultRowIdentifierQueryTransformer( elements, unidentifiedRowsReason );
+	}
+
+	/// Add the row of the collection table of the given join of a collection to
+	/// the given elements of the rows of the query, since each row of the table
+	/// is a row of the join.
+	///
+	/// @return why nothing identifies a row of the collection table, or `null`
+	///         if the row was added
+	private static @Nullable String addCollectionRow(
+			@Nonnull PluralTableGroup tableGroup,
+			@Nonnull List<RowElement> elements) {
+		final var collection = tableGroup.getModelPart();
+		final var key = collectionRowKey( collection );
+		if ( key != null ) {
+			elements.add( new RowElement( tableGroup, key ) );
+			return null;
+		}
+		else {
+			return isBag( collection.getCollectionDescriptor().getCollectionSemantics()
+					.getCollectionClassification() )
+					? "joins a collection which may hold an element more than once"
+					: "joins a collection whose index or element cannot be compared";
+		}
 	}
 
 	/// The part of the given collection, which has a collection table, whose
@@ -232,6 +279,35 @@ public class ResultRowIdentifierQueryTransformer implements QueryTransformer {
 	/// Add a selection of the given column which identifies, along with the other
 	/// such selections, the row of the query to which a row of the result belongs.
 	static void addResultRowIdentifierSelection(@Nonnull QuerySpec querySpec, @Nonnull ColumnReference column) {
+		addResultRowIdentifierSelection( querySpec, column, (BasicType<?>) column.getJdbcMapping() );
+	}
+
+	/// Mark the selection which the given query makes of the given column as one
+	/// which identifies, along with the other such selections, the row of the
+	/// query to which a row of the result belongs. A selection of the column is
+	/// added only if the query does not select it already, since an operand of a
+	/// set operation must not select a column twice on a database where
+	/// [query-group branches may not repeat a select item]
+	/// [org.hibernate.dialect.sql.ast.spi.SetOperationSupport.Capability#DUPLICATE_SELECT_ITEMS].
+	static void identifyResultRowBySelection(@Nonnull QuerySpec querySpec, @Nonnull ColumnReference column) {
+		final var selections = querySpec.getSelectClause().getSqlSelections();
+		for ( int i = 0; i < selections.size(); i++ ) {
+			final var selection = selections.get( i );
+			if ( !selection.isVirtual() && column.equals( selection.getExpression() ) ) {
+				selections.set( i, new ResultRowIdentifierSelection( selection ) );
+				return;
+			}
+		}
+		addResultRowIdentifierSelection( querySpec, column );
+	}
+
+	/// Add a selection of the given expression which identifies, along with the
+	/// other such selections, the row of the query to which a row of the result
+	/// belongs.
+	static void addResultRowIdentifierSelection(
+			@Nonnull QuerySpec querySpec,
+			@Nonnull Expression expression,
+			@Nonnull BasicType<?> type) {
 		final var selectClause = querySpec.getSelectClause();
 		int jdbcPosition = 1;
 		for ( var selection : selectClause.getSqlSelections() ) {
@@ -242,8 +318,8 @@ public class ResultRowIdentifierQueryTransformer implements QueryTransformer {
 		selectClause.addSqlSelection( new ResultRowIdentifierSelection(
 				jdbcPosition,
 				selectClause.getSqlSelections().size(),
-				column,
-				(BasicType<?>) column.getJdbcMapping()
+				expression,
+				type
 		) );
 	}
 

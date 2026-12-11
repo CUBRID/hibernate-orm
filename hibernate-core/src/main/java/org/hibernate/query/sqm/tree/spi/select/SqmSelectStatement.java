@@ -59,6 +59,7 @@ import static java.util.Collections.unmodifiableSet;
 import static org.hibernate.query.sqm.internal.SqmAggregateFunctionChecker.hasAggregateFunctions;
 import static org.hibernate.query.sqm.internal.SqmFetchJoinRemover.removeFetchJoins;
 import static org.hibernate.query.sqm.internal.SqmMappingModelHelper.resolveMappingModelExpressible;
+import static org.hibernate.query.sqm.spi.SqmCreationHelper.IMPLICIT_ALIAS;
 import static org.hibernate.query.sqm.spi.SqmQuerySource.CRITERIA;
 import static org.hibernate.query.sqm.tree.spi.SqmCopyContext.noParamCopyContext;
 import static org.hibernate.query.sqm.tree.spi.SqmJoinType.FULL;
@@ -792,7 +793,8 @@ public class SqmSelectStatement<T> extends AbstractSqmSelectQuery<T>
 		final var pathSource = path.getReferencedPathSource();
 		final var nature = CollectionPart.Nature.fromNameExact( pathSource.getPathName() );
 		if ( nature == null ) {
-			return lhs.join( pathSource.getPathName() );
+			// Preserve the implicit path's identity instead of creating an independent join.
+			return lhs.join( pathSource.getPathName(), SqmJoinType.INNER, IMPLICIT_ALIAS );
 		}
 		else if ( nature == CollectionPart.Nature.ELEMENT ) {
 			// A join of a collection joins its elements.
@@ -800,7 +802,13 @@ public class SqmSelectStatement<T> extends AbstractSqmSelectQuery<T>
 		}
 		// A map key is part of the collection join,
 		// not an association attribute of the element entity.
-		final var join = new SqmPluralPartJoin<>( lhs, pathSource, null, SqmJoinType.INNER, path.nodeBuilder() );
+		final var join = new SqmPluralPartJoin<>(
+				lhs,
+				pathSource,
+				IMPLICIT_ALIAS,
+				SqmJoinType.INNER,
+				path.nodeBuilder()
+		);
 		lhs.addSqmJoin( join );
 		return join;
 	}

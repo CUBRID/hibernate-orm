@@ -606,20 +606,20 @@ public interface SelectionQuery<R> extends TypedQuery<R>, Query<R> {
 	 * by the database, in a derived table over its root entity, only when
 	 * all of the following rules are satisfied:
 	 * <ol>
-	 * <li>Every item in the {@code from} clause is an entity, and not a
-	 *     subquery, CTE, or set-returning function.
+	 * <li>The root from which the collection is fetched is an entity.
+	 *     Other roots may be subqueries, CTEs, or set-returning functions.
 	 * <li>The {@code order by} criteria do not refer to an element of a
 	 *     fetched collection, nor to anything joined via such an element.
 	 * <li>If the query uses {@code union}, {@code intersect}, or
 	 *     {@code except}, then every operand selects exactly one entity,
-	 *     its root, the same entity in every operand, without an
+	 *     one of its roots, the same entity in every operand, without an
 	 *     {@code order by}, offset, or limit of its own, and every join
 	 *     below a fetched collection has the same join type in every
 	 *     operand.
 	 * <li>The database supports offset and fetch in a subquery, and, for
 	 *     a set operation, a set operation in a subquery. A query with
 	 *     {@code fetch first n percent} also requires support for window
-	 *     functions.
+	 *     functions or native percent fetching.
 	 * <li>Unless the entities which the query selects determine each of
 	 *     its rows, as when it selects just its root entity and joins no
 	 *     collection, the query is not {@code distinct}.
@@ -630,6 +630,21 @@ public interface SelectionQuery<R> extends TypedQuery<R>, Query<R> {
 	 * A warning is logged, or, if
 	 * {@value org.hibernate.cfg.QuerySettings#FAIL_ON_PAGINATION_OVER_COLLECTION_FETCH}
 	 * is enabled, an exception is thrown.
+	 * <p>
+	 * A set operation which retains duplicate rows, such as {@code union
+	 * all}, returns an entity once for each operand which returns it, and
+	 * each of those results has its complete collection. Such a query is
+	 * paginated by the database only if, in addition, the database can
+	 * number the rows of a query.
+	 * <p>
+	 * When an operand of such a set operation may itself return the
+	 * selected entity more than once, since it has an additional root, or
+	 * joins a collection, the rows of the set operation are numbered in a
+	 * derived table even when the query has no limit, so that its results
+	 * can be told apart from the rows which a fetched collection adds. If
+	 * the database cannot number the rows of a query, or does not support
+	 * a set operation in a subquery, or if the third rule above is not
+	 * satisfied, the query is rejected.
 	 * <p>
 	 * For a query with implicit polymorphism, the offset and limit apply
 	 * to the concatenated results of the SQL queries executed for each

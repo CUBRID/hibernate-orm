@@ -54,6 +54,17 @@ This section describes changes to contracts (classes, interfaces, methods, etc.)
 
 This section describes changes to contracts (classes, interfaces, methods, etc.) which are considered https://hibernate.org/community/compatibility-policy/#spi[SPI].
 
+[[sqm-pagination-outcome]]
+=== Pagination in custom SQM query plans
+
+SQM translation now reports where pagination is applied through `SqmTranslation.getPagination()`.
+Custom query plans must consume this outcome after translation.
+For `MEMORY`, the root SQL limit is omitted and the plan must apply the requested page after assembling the results.
+For `DERIVED_TABLE`, the rewritten SQL already applies the page and the plan must suppress any additional outer SQL or JDBC limit.
+
+The protected pagination helpers in `SelectionQueryImpl` have been removed.
+Integrations which implement their own query execution, including Hibernate Reactive, must adapt their plans to the translation outcome instead of predicting collection fetches before translation.
+
 [[legacy-sybase-forced-follow-on-locking]]
 === Forced follow-on locking with legacy Sybase dialects
 
@@ -122,6 +133,70 @@ An audit row of an entity is no longer written from the state of an entity insta
 
 This section describes changes in behavior that applications should be aware of.
 
+[[declined-collection-fetch-rewrites]]
+=== Collection fetches which cannot be rewritten
+
+When a rewrite is needed only for pagination and cannot be performed, pagination is applied to the complete assembled results in memory.
+This prevents limits from truncating a fetched collection if SQL translation declines the rewrite.
+The setting `hibernate.query.fail_on_pagination_over_collection_fetch` also applies to this fallback.
+
+Some queries need the rewrite to preserve their result rows even without pagination.
+If that rewrite cannot be performed, Hibernate now throws `QueryException` instead of returning incorrect results.
+
+A set operation which retains duplicates, such as `union all`, may return an entity more than once.
+When every operand of a `union all` returns the entity at most once, a result is identified by the operand which returns it, and the query needs no rewrite unless it is paginated by the database.
+Otherwise, when an operand repeats the selected entity, as it does when it has an additional root, or joins a collection, Hibernate must number the results of the set operation before fetching the collection, even without pagination.
+The query is rejected if the database cannot number rows, or does not support a set operation in a subquery, or if the operands do not each select just one entity, the same entity in every operand, without an `order by`, offset, or limit of their own.
+
+[[union-all-collection-fetch]]
+=== Results of a `union all` which fetches a collection
+
+A `union all` which fetches a collection, by a `join fetch`, an entity graph, or a fetch profile, now returns an entity once for each operand which returns it, just as it does when it fetches no collection.
+Previously, an entity returned by several operands occurred just once in the results of such a query, though `getResultCount()` counted it once for each operand.
+Use `union` to remove duplicate instances.
+
+[[restricted-collection-fetches]]
+=== Restrictions on fetched collections
+
+HQL and Criteria queries now reject uses of a collection fetch which could initialize the collection with incomplete contents.
+This includes restrictions in `where`, `group by`, or `having`, aggregation over fetched elements, fetching a subtype using `treat()`, and dependent inner joins below a fetched collection.
+Such queries raise a `SemanticException` identifying the collection and the offending use.
+
+Use a separate join for restrictions and a left join for nested fetching.
+For example, replace:
+
+[source,hql]
+----
+from Book b join fetch b.authors a where a.name = :name
+----
+
+with:
+
+[source,hql]
+----
+select distinct b
+from Book b
+    join b.authors a
+    left join fetch b.authors
+where a.name = :name
+----
+
+The `distinct` removes repeated books introduced by the separate restricting join.
+Select expressions may no longer reference fetched collection elements, including inside functions, constructor expressions, or subqueries.
+An ordinary join may not depend on a fetch join through its join path or its `on` condition.
+This applies to both inner and outer joins, and to dependencies on fetched to-one associations as well as collections.
+Use a separate ordinary join when projecting collection elements or declaring further ordinary joins:
+
+[source,hql]
+----
+select book, author.name
+from Book book
+    join book.authors author
+    left join fetch book.authors
+----
+
+Ordering by fetched elements remains supported, as do nested left fetch joins and session filters for intentionally filtering collection contents.
+
 [[stateless-auto-enabled-filters]]
 === Automatically enabled filters in stateless sessions
 
@@ -178,6 +253,10 @@ Previously, when a query returned just one entity, and the query was not known t
 Duplicate instances were also removed from the results of a query which fetched a collection, by a `join fetch`, an entity graph, or a fetch profile.
 Only the rows which a fetched collection adds to a row of the query are still merged into one result.
 Use `select distinct` to remove duplicate instances.
+
+An implicit join of a collection, for example `element(c.legs)` in the `where` clause, is also a join of the rows of the query.
+When an entity graph or fetch profile fetches the same collection, the collection is now fetched by a join of its own, with every one of its elements, and the query returns an entity once for each row of the implicit join.
+Previously, the fetch and the implicit join shared one join, and so a restriction on the implicit join left the fetched collection incomplete.
 
 [[timezone-storage-property-access]]
 === Timezone column storage with property access
