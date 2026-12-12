@@ -8,6 +8,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import jakarta.annotation.Nonnull;
 import jakarta.persistence.criteria.BooleanExpression;
@@ -38,7 +39,12 @@ import org.hibernate.query.sqm.tree.spi.SqmRenderContext;
 import org.hibernate.query.sqm.tree.spi.SqmVisitableNode;
 import org.hibernate.query.sqm.tree.spi.domain.SqmBasicValuedSimplePath;
 import org.hibernate.query.sqm.tree.spi.domain.SqmEmbeddedValuedSimplePath;
+import org.hibernate.query.sqm.tree.spi.domain.SqmElementAggregateFunction;
 import org.hibernate.query.sqm.tree.spi.domain.SqmEntityValuedSimplePath;
+import org.hibernate.query.sqm.tree.spi.domain.SqmFkExpression;
+import org.hibernate.query.sqm.tree.spi.domain.SqmFunctionRoot;
+import org.hibernate.query.sqm.tree.spi.domain.SqmIndexAggregateFunction;
+import org.hibernate.query.sqm.tree.spi.domain.SqmIndexedCollectionAccessPath;
 import org.hibernate.query.sqm.tree.spi.domain.SqmPath;
 import org.hibernate.query.sqm.tree.spi.domain.SqmPathWrapper;
 import org.hibernate.query.sqm.tree.spi.domain.SqmPluralValuedSimplePath;
@@ -47,9 +53,12 @@ import org.hibernate.query.sqm.tree.spi.expression.SqmExpression;
 import org.hibernate.query.sqm.tree.spi.expression.SqmFunction;
 import org.hibernate.query.sqm.tree.spi.expression.SqmOver;
 import org.hibernate.query.sqm.tree.spi.from.SqmAttributeJoin;
+import org.hibernate.query.sqm.tree.spi.from.SqmCrossJoin;
+import org.hibernate.query.sqm.tree.spi.from.SqmEntityJoin;
 import org.hibernate.query.sqm.tree.spi.from.SqmFrom;
 import org.hibernate.query.sqm.tree.spi.from.SqmFromClause;
 import org.hibernate.query.sqm.tree.spi.from.SqmFromClauseContainer;
+import org.hibernate.query.sqm.tree.spi.from.SqmFunctionJoin;
 import org.hibernate.query.sqm.tree.spi.from.SqmJoin;
 import org.hibernate.query.sqm.tree.spi.from.SqmRoot;
 import org.hibernate.query.sqm.tree.spi.predicate.SqmPredicate;
@@ -112,7 +121,8 @@ public class SqmQuerySpec<T> extends SqmQueryPart<T>
 		if ( existing != null ) {
 			return existing;
 		}
-		final SqmQuerySpec<T> querySpec = context.registerCopy( this, new SqmQuerySpec<>( nodeBuilder() ) );
+		final SqmQuerySpec<T> querySpec =
+				context.registerCopy( this, new SqmQuerySpec<>( nodeBuilder() ) );
 		querySpec.fromClause = fromClause.copy( context );
 		querySpec.selectClause = selectClause.copy( context );
 		if ( whereClause != null ) {
@@ -587,6 +597,103 @@ public class SqmQuerySpec<T> extends SqmQueryPart<T>
 	}
 
 	/**
+	 * Does this query order by scalar expressions involving only the entity
+	 * it selects and its singular attributes?
+	 */
+	public boolean ordersByStateOfSelectedEntity() {
+		if ( getSortSpecifications().isEmpty() ) {
+			return true;
+		}
+		final var selections = selectedNodes();
+		if ( selections.size() != 1 || !( selections.get( 0 ) instanceof SqmPath<?> entity ) || ordersAcrossRows() ) {
+			return false;
+		}
+		final var entities = singleton( entity.getNavigablePath() );
+		final var paths = new ArrayList<SqmPath<?>>();
+		final var visitor = new ReferencedPathVisitor( paths::add );
+		for ( var sort : getSortSpecifications() ) {
+			if ( sort.getSortExpression() instanceof SqmPath<?> path ) {
+				paths.add( path );
+			}
+			else {
+				visitor.visitSortSpecification( sort );
+			}
+		}
+		for ( var path : paths ) {
+			if ( !isStateOfEntity( path, entities ) ) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Also finds a root or join which is referred to by its alias alone, and
+	 * the path which a foreign key, element, or index expression refers to.
+	 */
+	private static final class ReferencedPathVisitor extends SqmPathVisitor {
+		private final Consumer<SqmPath<?>> pathConsumer;
+
+		ReferencedPathVisitor(Consumer<SqmPath<?>> pathConsumer) {
+			super( pathConsumer );
+			this.pathConsumer = pathConsumer;
+		}
+
+		@Override
+		public Object visitRootPath(SqmRoot<?> root) {
+			pathConsumer.accept( root );
+			return root;
+		}
+
+		@Override
+		public Object visitRootFunction(SqmFunctionRoot<?> root) {
+			return visitRootPath( root );
+		}
+
+		@Override
+		public Object visitQualifiedFunctionJoin(SqmFunctionJoin<?> join) {
+			pathConsumer.accept( join );
+			return join;
+		}
+
+		@Override
+		public Object visitCrossJoin(SqmCrossJoin<?, ?> join) {
+			pathConsumer.accept( join );
+			return join;
+		}
+
+		@Override
+		public Object visitQualifiedEntityJoin(SqmEntityJoin<?, ?> join) {
+			pathConsumer.accept( join );
+			return join;
+		}
+
+		@Override
+		public Object visitFkExpression(SqmFkExpression<?> fkExpression) {
+			pathConsumer.accept( fkExpression.getLhs() );
+			return fkExpression;
+		}
+
+		@Override
+		public Object visitIndexedPluralAccessPath(SqmIndexedCollectionAccessPath<?> path) {
+			pathConsumer.accept( path );
+			return path;
+		}
+
+		@Override
+		public Object visitElementAggregateFunction(SqmElementAggregateFunction<?> path) {
+			pathConsumer.accept( path );
+			return path;
+		}
+
+		@Override
+		public Object visitIndexAggregateFunction(SqmIndexAggregateFunction<?> path) {
+			pathConsumer.accept( path );
+			return path;
+		}
+	}
+
+	/**
 	 * Is the given path one of the given entities, or does it navigate from one
 	 * of them by way of singular attributes, so that it is determined by the
 	 * entity?
@@ -667,10 +774,11 @@ public class SqmQuerySpec<T> extends SqmQueryPart<T>
 	public @Nullable SqmRoot<?> getSelectedRoot() {
 		final var selections = selectedNodes();
 		return selections.size() == 1
-				&& selections.get( 0 ) instanceof SqmRoot<?> root
-				&& root.getReferencedPathSource() instanceof EntityDomainType<?>
-				&& fromClause.getRoots().contains( root )
-				? root : null;
+			&& selections.get( 0 ) instanceof SqmRoot<?> root
+			&& root.getReferencedPathSource() instanceof EntityDomainType<?>
+			&& fromClause.getRoots().contains( root )
+					? root
+					: null;
 	}
 
 	/**

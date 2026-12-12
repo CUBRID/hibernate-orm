@@ -193,40 +193,21 @@ public interface SelectionQuery<R> extends TypedQuery<R>, Query<R> {
 	 * A query which fetches a collection can be processed incrementally
 	 * only when all of the following rules are satisfied:
 	 * <ol>
-	 * <li>The result query does not use {@code union}, {@code intersect},
-	 *     or {@code except}.
-	 * <li>The {@code select} list must contain exactly one entity, without
-	 *     additional selections or constructor projection. The selected
-	 *     entity may be a root or a joined entity.
-	 * <li>The {@code order by} criteria must follow a constrained format.
-	 *     Before the complete selected entity identifier, each item must
-	 *     be the entity itself, an ordinary mapped attribute, a path
-	 *     through embedded attributes or inner/left to-one joins without
-	 *     an additional {@code on} condition, or a supported deterministic
-	 *     scalar expression over such values, literals, and parameters.
-	 *     Next, every identifier attribute of the entity must be listed.
-	 *     Any other ordering expression must come after the complete
-	 *     identifier. Missing identifier columns are automatically appended
-	 *     to the end of the {@code order by} list. Thus,
-	 *     {@code order by p.name, p.id, c.name} is accepted;
-	 *     {@code order by p.name} is accepted as a shorthand for
-	 *     {@code order by p.name, p.id};
-	 *     but {@code order by p.name, c.name} is rejected when {@code c}
-	 *     is a collection element.
-	 * <li>The query must be executed without a {@link ResultListTransformer}
-	 *     and, usually, without a {@link TupleTransformer} or result type
-	 *     constructor used to package the query results.
+	 * <li>The query is not {@code distinct}, or, alternatively, if it
+	 *     is {@code distinct}, it selects a single entity and orders
+	 *     only by scalar expressions involving singular attributes of
+	 *     the entity.
+	 * <li>Every operand of a set operation such as {@code union all}
+	 *     selects a single entity of the same type.
+	 * <li>No {@code order by} item refers to a fetched collection.
+	 * <li>Every root type is an entity type; that is, the query does
+	 *     not involve implicit polymorphism.
+	 * <li>The query is executed without a {@link ResultListTransformer}.
 	 * </ol>
 	 * <p>
 	 * If these requirements are not met, the complete result list is
 	 * materialized into memory before the stream is returned, which is
 	 * equivalent to calling {@code getResultList().stream()}.
-	 * <p>
-	 * The result list is also materialized for a query with implicit
-	 * polymorphism, where a type named in the {@code from} clause is
-	 * not itself an entity, but is extended or implemented by more than
-	 * one entity, so that a separate SQL query is executed for each of
-	 * those entities.
 	 *
 	 * @return The results as a {@link Stream}
 	 *

@@ -133,6 +133,17 @@ An audit row of an entity is no longer written from the state of an entity insta
 
 This section describes changes in behavior that applications should be aware of.
 
+[[parenthesized-query-pagination]]
+=== Pagination of parenthesized queries
+
+An `order by`, `limit`, or `offset` after a parenthesized HQL query now applies to the results of that query, preserving any limit or offset inside the parentheses.
+Previously, the outer clauses could replace the inner clauses and return different rows.
+For example, `(select c.id from Cat c order by c.id desc limit 2) offset 1` now returns at most one row.
+
+Preserving both levels of pagination sometimes requires a derived table.
+When the parenthesized query references an outer query, databases which do not allow that reference from a derived table, including H2 and MariaDB, reject the SQL.
+Such queries previously ran with the inner clauses overwritten and must be rewritten for these databases.
+
 [[declined-collection-fetch-rewrites]]
 === Collection fetches which cannot be rewritten
 
@@ -257,6 +268,24 @@ Use `select distinct` to remove duplicate instances.
 An implicit join of a collection, for example `element(c.legs)` in the `where` clause, is also a join of the rows of the query.
 When an entity graph or fetch profile fetches the same collection, the collection is now fetched by a join of its own, with every one of its elements, and the query returns an entity once for each row of the implicit join.
 Previously, the fetch and the implicit join shared one join, and so a restriction on the implicit join left the fetched collection incomplete.
+
+[[oracle-json-comparisons]]
+=== Oracle JSON comparisons
+
+Whole-JSON equality, inequality, null-safe distinctness, and list membership on Oracle
+now use structural JSON comparison via `json_equal`.
+In particular, Oracle 19c JSON stored as BLOB is no longer compared as serialized bytes:
+object member order, insignificant whitespace, and equivalent numeric representations
+no longer make otherwise equal JSON documents unequal. Array element order remains significant.
+
+SQL `NULL` retains SQL three-valued comparison semantics and is distinct from a JSON document
+containing JSON `null`. These comparisons apply to JSON documents supported by the server:
+Oracle 19c supports objects and arrays, including nested JSON `null`, but does not gain
+support for top-level JSON scalars. Top-level JSON `null` and other scalars require Oracle
+21c or newer with the appropriate database compatibility level.
+Duplicate object keys have no deterministic equality guarantee.
+Invalid non-null JSON raises a database error when evaluated by the comparison.
+No schema or data migration is required. Ordering and subquery membership are outside this change.
 
 [[timezone-storage-property-access]]
 === Timezone column storage with property access

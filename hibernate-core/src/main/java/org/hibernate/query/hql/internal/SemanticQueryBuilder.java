@@ -359,6 +359,8 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 	// This is necessary, so that the recursive query part of a CTE can access its own structure.
 	// Note that the structure is based on the non-recursive query part, so there is no cycle
 	private JpaCteCriteria<?> currentPotentialRecursiveCte;
+	// Whether the query being processed is an operand of a set operation
+	private boolean inSetOperation;
 
 	public SemanticQueryBuilder(
 			Class<R> expectedResultType,
@@ -801,8 +803,9 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 		try {
 			currentPotentialRecursiveCte = null;
 			// A recursive query is only possible if there are 2 ordered queries e.g. `q1 op q2`
-			if ( queryExpressionContext.orderedQuery().size() == 2 ) {
-				if ( handleRecursive( ctx, queryExpressionContext, cteContainer, name, cte, materialization ) ) {
+			final var queryExpressionBodyContext = queryExpressionContext.queryExpressionBody();
+			if ( queryExpressionBodyContext.orderedQuery().size() == 2 ) {
+				if ( handleRecursive( ctx, queryExpressionBodyContext, cteContainer, name, cte, materialization ) ) {
 					return null;
 				}
 			}
@@ -821,7 +824,7 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 
 	private boolean handleRecursive(
 			HqlParser.CteContext cteContext,
-			HqlParser.QueryExpressionContext setContext,
+			HqlParser.QueryExpressionBodyContext setContext,
 			SqmCteContainer cteContainer,
 			String name,
 			SqmSelectQuery<Object> cte,
@@ -1005,18 +1008,146 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 
 	@Override
 	public SqmQueryPart<?> visitNestedQueryExpression(HqlParser.NestedQueryExpressionContext ctx) {
-		final var queryPart = (SqmQueryPart<?>) ctx.queryExpression().accept( this );
+		final var nestedQueryPart = visitQueryExpressionBody( ctx.queryExpressionBody() );
 		final var firstProcessingState = processingStateStack.pop();
 		processingStateStack.push(
 				new SqmQueryPartCreationProcessingStateStandardImpl(
-						processingStateStack.getCurrent(),
+						firstProcessingState.getParentProcessingState(),
 						firstProcessingState.getProcessingQuery(),
 						this
 				)
 		);
-		visitOrderBy( queryPart, ctx.orderByClause() );
-		visitLimitOffset( queryPart, ctx.limitOffset() );
+		final var orderByClauseContext = ctx.orderByClause();
+		final var limitOffsetContext = ctx.limitOffset();
+		final SqmQueryPart<?> queryPart;
+		if ( ( orderByClauseContext != null || hasLimitOffset( limitOffsetContext ) )
+				&& ( nestedQueryPart.getOffsetExpression() != null
+					|| nestedQueryPart.getFetchExpression() != null ) ) {
+			// The clauses apply to the result of the parenthesized query, after
+			// its own 'limit' or 'offset', so they may not replace its clauses
+			if ( orderByClauseContext == null
+					// the limit of the query options replaces the clauses of the
+					// query of a select statement, but not those of a nested query
+					&& !isQueryOfSelectStatement( ctx )
+					&& combineLimitOffset( nestedQueryPart, limitOffsetContext ) ) {
+				return nestedQueryPart;
+			}
+			queryPart = new SqmQueryGroup<>( nestedQueryPart, SetOperator.UNION_ALL );
+			setCurrentQueryPart( queryPart );
+			if ( orderByClauseContext == null ) {
+				// keep the ordering of the rows of the parenthesized query
+				((SqmQueryGroup<?>) queryPart).inheritOrderByClause();
+			}
+		}
+		else {
+			queryPart = nestedQueryPart;
+			if ( queryPart instanceof SqmQuerySpec<?> querySpec ) {
+				// the 'order by' may refer to the select items by position or alias
+				final var pathRegistry = processingStateStack.getCurrent().getPathRegistry();
+				for ( var selection : querySpec.getSelectClause().getSelections() ) {
+					pathRegistry.register( selection );
+				}
+			}
+		}
+		visitOrderBy( queryPart, orderByClauseContext );
+		visitLimitOffset( queryPart, limitOffsetContext );
 		return queryPart;
+	}
+
+	/**
+	 * Apply literal {@code limit} and {@code offset} clauses of a parenthesized
+	 * query to the rows selected by its own literal {@code limit} and
+	 * {@code offset}, by adjusting them, so that its ordering still applies.
+	 *
+	 * @return {@code false} if the clauses could not be combined
+	 */
+	private boolean combineLimitOffset(SqmQueryPart<?> queryPart, HqlParser.LimitOffsetContext ctx) {
+		final var limitClauseContext = ctx.limitClause();
+		final var offsetClauseContext = ctx.offsetClause();
+		final var fetchClauseContext = ctx.fetchClause();
+		if ( getCreationOptions().useStrictJpaCompliance()
+				|| limitClauseContext != null && fetchClauseContext != null
+				|| fetchClauseContext != null && visitFetchClauseType( fetchClauseContext ) != FetchClauseType.ROWS_ONLY
+				|| queryPart.getFetchClauseType() != FetchClauseType.ROWS_ONLY ) {
+			return false;
+		}
+		final HqlParser.ParameterOrIntegerLiteralContext outerFetchContext;
+		if ( limitClauseContext != null ) {
+			outerFetchContext = limitClauseContext.parameterOrIntegerLiteral();
+		}
+		else if ( fetchClauseContext != null ) {
+			outerFetchContext = fetchClauseContext.fetchCountOrPercent().parameterOrIntegerLiteral();
+		}
+		else {
+			outerFetchContext = null;
+		}
+		final var outerOffsetContext =
+				offsetClauseContext == null ? null : offsetClauseContext.parameterOrIntegerLiteral();
+		final var innerFetch = integerValue( queryPart.getFetchExpression() );
+		final var innerOffset = integerValue( queryPart.getOffsetExpression() );
+		if ( outerFetchContext != null && outerFetchContext.INTEGER_LITERAL() == null
+				|| outerOffsetContext != null && outerOffsetContext.INTEGER_LITERAL() == null
+				|| queryPart.getFetchExpression() != null && innerFetch == null
+				|| queryPart.getOffsetExpression() != null && innerOffset == null ) {
+			return false;
+		}
+		final Integer outerFetch =
+				outerFetchContext == null ? null
+						: integerLiteral( outerFetchContext.INTEGER_LITERAL().getText() ).getLiteralValue();
+		final int outerOffset =
+				outerOffsetContext == null ? 0
+						: integerLiteral( outerOffsetContext.INTEGER_LITERAL().getText() ).getLiteralValue();
+		final long offset = ( innerOffset == null ? 0L : innerOffset.longValue() ) + outerOffset;
+		if ( offset > Integer.MAX_VALUE ) {
+			return false;
+		}
+		final Integer fetch;
+		if ( innerFetch == null ) {
+			fetch = outerFetch;
+		}
+		else {
+			final int remaining = Math.max( innerFetch - outerOffset, 0 );
+			fetch = outerFetch == null ? remaining : Math.min( remaining, outerFetch );
+		}
+		if ( fetch != null && fetch == 0 ) {
+			// not every database accepts a limit of zero rows
+			return false;
+		}
+		queryPart.setOffsetExpression( offset == 0 ? null : integerLiteral( Long.toString( offset ) ) );
+		queryPart.setFetchExpression( fetch == null ? null : integerLiteral( Integer.toString( fetch ) ) );
+		return true;
+	}
+
+	private static @Nullable Integer integerValue(@Nullable SqmExpression<?> expression) {
+		return expression instanceof SqmLiteral<?> literal && literal.getLiteralValue() instanceof Integer value
+				? value
+				: null;
+	}
+
+	private static boolean hasLimitOffset(HqlParser.LimitOffsetContext ctx) {
+		return ctx != null
+			&& ( ctx.limitClause() != null || ctx.offsetClause() != null || ctx.fetchClause() != null );
+	}
+
+	/**
+	 * Whether the given parenthesized query is the whole query of a select statement.
+	 */
+	private static boolean isQueryOfSelectStatement(HqlParser.NestedQueryExpressionContext ctx) {
+		var nested = ctx;
+		while ( nested.getParent() instanceof HqlParser.QueryExpressionBodyContext body
+				&& body.orderedQuery().size() == 1 ) {
+			final var parent = body.getParent();
+			if ( parent instanceof HqlParser.NestedQueryExpressionContext enclosing
+					&& enclosing.orderByClause() == null
+					&& !hasLimitOffset( enclosing.limitOffset() ) ) {
+				nested = enclosing;
+			}
+			else {
+				return parent instanceof HqlParser.QueryExpressionContext
+					&& parent.getParent() instanceof HqlParser.SelectStatementContext;
+			}
+		}
+		return false;
 	}
 
 	@Override
@@ -1025,14 +1156,35 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 		if ( withClauseContext != null ) {
 			withClauseContext.accept( this );
 		}
+		return visitQueryExpressionBody( ctx.queryExpressionBody() );
+	}
+
+	@Override
+	public SqmQueryPart<?> visitQueryExpressionBody(HqlParser.QueryExpressionBodyContext ctx) {
 		final var orderedQueryContexts = ctx.orderedQuery();
-		final var firstQueryPart = (SqmQueryPart<?>) orderedQueryContexts.get( 0 ).accept( this );
 		if ( orderedQueryContexts.size() == 1 ) {
-			return firstQueryPart;
+			return (SqmQueryPart<?>) orderedQueryContexts.get( 0 ).accept( this );
 		}
+		final boolean wasInSetOperation = inSetOperation;
+		inSetOperation = true;
+		try {
+			return visitSetOperation( ctx, orderedQueryContexts );
+		}
+		finally {
+			inSetOperation = wasInSetOperation;
+		}
+	}
+
+	private SqmQueryPart<?> visitSetOperation(
+			HqlParser.QueryExpressionBodyContext ctx,
+			List<HqlParser.OrderedQueryContext> orderedQueryContexts) {
+		final var firstQueryPart = (SqmQueryPart<?>) orderedQueryContexts.get( 0 ).accept( this );
 		final var setOperatorContexts = ctx.setOperator();
 		SqmQueryGroup<?> queryGroup =
 				firstQueryPart instanceof SqmQueryGroup<?> sqmQueryGroup
+						&& sqmQueryGroup.getOrderByClause() == null
+						&& sqmQueryGroup.getOffsetExpression() == null
+						&& sqmQueryGroup.getFetchExpression() == null
 						? sqmQueryGroup
 						: new SqmQueryGroup<>( firstQueryPart, visitSetOperator( setOperatorContexts.get( 0 ) ) );
 		setCurrentQueryPart( queryGroup );
@@ -1088,12 +1240,13 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 			}
 			else if ( simpleQueryCtx instanceof HqlParser.NestedQueryExpressionContext nestedQueryContext ) {
 				// A parenthesized operand has its own query, but is not a subquery.
-				// Replace the operand's state without adding a nesting level.
+				// Replace the operand's state without adding a nesting level, but
+				// keep it as the parent, since its query holds the CTEs in scope.
 				final var selectStatement = new SqmSelectStatement<>( nodeBuilder() );
-				processingStateStack.pop();
+				final var operandProcessingState = processingStateStack.pop();
 				processingStateStack.push(
 						new SqmQueryPartCreationProcessingStateStandardImpl(
-								processingStateStack.getCurrent(),
+								operandProcessingState,
 								selectStatement,
 								this
 						)
@@ -1592,6 +1745,7 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 	}
 
 	private SqmExpression<?> resolveOrderByOrGroupByExpression(
+			String clause,
 			ParseTree child,
 			boolean definedCollate,
 			boolean allowPositionalOrAliases) {
@@ -1615,7 +1769,7 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 			final var nodeByPosition = nodeByPosition( queryPart, position, processingState );
 			if ( nodeByPosition == null ) {
 				throw new SemanticException( "Numeric literal '" + position
-						+ "' used in 'group by' does not match a registered select item",
+						+ "' used in '" + clause + "' does not match a registered select item",
 						query );
 			}
 
@@ -1742,7 +1896,7 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 
 	@Override
 	public SqmExpression<?> visitGroupByExpression(HqlParser.GroupByExpressionContext ctx) {
-		return resolveOrderByOrGroupByExpression( ctx.getChild( 0 ), ctx.getChildCount() > 1, true );
+		return resolveOrderByOrGroupByExpression( "group by", ctx.getChild( 0 ), ctx.getChildCount() > 1, true );
 	}
 
 	@Override
@@ -1816,7 +1970,12 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 	}
 
 	public SqmExpression<?> visitSortExpression(HqlParser.SortExpressionContext ctx, boolean allowPositionalOrAliases) {
-		return resolveOrderByOrGroupByExpression( ctx.getChild( 0 ), ctx.getChildCount() > 1, allowPositionalOrAliases );
+		return resolveOrderByOrGroupByExpression(
+				"order by",
+				ctx.getChild( 0 ),
+				ctx.getChildCount() > 1,
+				allowPositionalOrAliases
+		);
 	}
 
 	private SqmQuerySpec<?> currentQuerySpec() {
@@ -2121,6 +2280,13 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 						query
 				);
 			}
+			if ( inSetOperation ) {
+				throw new SemanticException(
+						"Implicitly-polymorphic domain path in operand of set operation '"
+								+ entityDescriptor.getName() + "'",
+						query
+				);
+			}
 		}
 
 		final var sqmRoot = new SqmRoot<>( entityDescriptor, alias, true, nodeBuilder() );
@@ -2174,16 +2340,24 @@ public class SemanticQueryBuilder<R> extends HqlParserBaseVisitor<Object> implem
 
 	@Override
 	public SqmCteStatement<?> findCteStatement(String name) {
-		return currentPotentialRecursiveCte != null
-			&& name.equals( currentPotentialRecursiveCte.getName() )
-				? (SqmCteStatement<?>) currentPotentialRecursiveCte
-				: processingStateStack.findCurrentFirstWithParameter( name, SemanticQueryBuilder::matchCteStatement );
-	}
-
-	private static SqmCteStatement<?> matchCteStatement(SqmCreationProcessingState state, String n) {
-		return state.getProcessingQuery() instanceof SqmCteContainer container
-				? container.getCteStatement( n )
-				: null;
+		if ( currentPotentialRecursiveCte != null
+				&& name.equals( currentPotentialRecursiveCte.getName() ) ) {
+			return (SqmCteStatement<?>) currentPotentialRecursiveCte;
+		}
+		// Follow the parent states, not the stack: the state of a parenthesized
+		// operand of a set operation replaces the state of the query holding
+		// the CTEs on the stack, but keeps it as its parent.
+		for ( var processingState = processingStateStack.getCurrent();
+				processingState != null;
+				processingState = processingState.getParentProcessingState() ) {
+			if ( processingState.getProcessingQuery() instanceof SqmCteContainer container ) {
+				final var cteStatement = container.getCteStatement( name );
+				if ( cteStatement != null ) {
+					return cteStatement;
+				}
+			}
+		}
+		return null;
 	}
 
 	@Override

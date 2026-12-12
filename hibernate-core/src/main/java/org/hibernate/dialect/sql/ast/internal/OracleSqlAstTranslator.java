@@ -27,6 +27,7 @@ import org.hibernate.metamodel.mapping.EntityMappingType;
 import org.hibernate.metamodel.mapping.JdbcMappingContainer;
 import org.hibernate.metamodel.mapping.SqlTypedMapping;
 import org.hibernate.query.IllegalQueryOperationException;
+import org.hibernate.query.sqm.CastType;
 import org.hibernate.query.sqm.ComparisonOperator;
 import org.hibernate.query.common.FetchClauseType;
 import org.hibernate.query.common.FrameExclusion;
@@ -52,6 +53,7 @@ import org.hibernate.sql.ast.spi.query.from.TableGroup;
 import org.hibernate.sql.ast.spi.query.from.UnionTableGroup;
 import org.hibernate.sql.ast.spi.query.insert.InsertSelectStatement;
 import org.hibernate.sql.ast.spi.query.predicate.InArrayPredicate;
+import org.hibernate.sql.ast.spi.query.predicate.InListPredicate;
 import org.hibernate.sql.ast.spi.query.predicate.InSubQueryPredicate;
 import org.hibernate.sql.ast.spi.query.predicate.Predicate;
 import org.hibernate.sql.ast.spi.query.select.QueryGroup;
@@ -394,6 +396,13 @@ public class OracleSqlAstTranslator<T extends JdbcOperation> extends SqlAstTrans
 
 	@Override
 	protected void renderComparison(Expression lhs, ComparisonOperator operator, Expression rhs) {
+		if ( ( isJsonExpression( lhs ) || isJsonExpression( rhs ) )
+				&& ( operator == ComparisonOperator.EQUAL || operator == ComparisonOperator.NOT_EQUAL
+						|| operator == ComparisonOperator.DISTINCT_FROM
+						|| operator == ComparisonOperator.NOT_DISTINCT_FROM ) ) {
+			renderJsonComparison( lhs, operator, rhs );
+			return;
+		}
 		final JdbcMappingContainer lhsExpressionType = lhs.getExpressionType();
 		if ( lhsExpressionType == null || lhsExpressionType.getJdbcTypeCount() != 1 ) {
 			renderComparisonEmulateDecode( lhs, operator, rhs );
@@ -526,6 +535,72 @@ public class OracleSqlAstTranslator<T extends JdbcOperation> extends SqlAstTrans
 		}
 	}
 
+	private static boolean isJsonExpression(Expression expression) {
+		final var type = expression.getExpressionType();
+		return type != null && type.getJdbcTypeCount() == 1
+				&& type.getSingleJdbcMapping().getJdbcType().isJson();
+	}
+
+	private static Expression unwrapSingleElementTuple(Expression expression) {
+		final var tuple = SqlTupleContainer.getSqlTuple( expression );
+		return tuple != null && tuple.getExpressions().size() == 1
+				? tuple.getExpressions().get( 0 )
+				: expression;
+	}
+
+	private void renderJsonComparison(Expression lhs, ComparisonOperator operator, Expression rhs) {
+		final boolean nullSafe = operator == ComparisonOperator.DISTINCT_FROM
+				|| operator == ComparisonOperator.NOT_DISTINCT_FROM;
+		appendSql( "case when " );
+		if ( nullSafe ) {
+			lhs.accept( this );
+			appendSql( " is null and " );
+			rhs.accept( this );
+			appendSql( " is null then 1 when " );
+		}
+		lhs.accept( this );
+		appendSql( " is null or " );
+		rhs.accept( this );
+		appendSql( nullSafe ? " is null then 0 when json_equal(" : " is null then null when json_equal(" );
+		renderJsonComparisonOperand( lhs );
+		appendSql( ',' );
+		renderJsonComparisonOperand( rhs );
+		appendSql( " error on error) then 1 else 0 end=" );
+		appendSql( operator == ComparisonOperator.EQUAL || operator == ComparisonOperator.NOT_DISTINCT_FROM
+				? '1' : '0' );
+	}
+
+	private void renderJsonComparisonOperand(Expression expression) {
+		if ( getDialect().getVersion().isSame( 21 ) ) {
+			// Oracle 21c's JSON_EQUAL accepts top-level scalars only as native JSON.
+			appendSql( "json(" );
+			expression.accept( this );
+			appendSql( CLOSE_PARENTHESIS );
+		}
+		else {
+			expression.accept( this );
+		}
+	}
+
+	@Override
+	protected void renderInListPredicate(InListPredicate predicate) {
+		final var lhs = unwrapSingleElementTuple( predicate.getTestExpression() );
+		if ( !isJsonExpression( lhs ) || predicate.getListExpressions().isEmpty() ) {
+			super.renderInListPredicate( predicate );
+			return;
+		}
+		final var operator = predicate.isNegated() ? ComparisonOperator.NOT_EQUAL : ComparisonOperator.EQUAL;
+		final String junction = predicate.isNegated() ? " and " : " or ";
+		appendSql( OPEN_PARENTHESIS );
+		String separator = "";
+		for ( var expression : predicate.getListExpressions() ) {
+			appendSql( separator );
+			renderJsonComparison( lhs, operator, unwrapSingleElementTuple( expression ) );
+			separator = junction;
+		}
+		appendSql( CLOSE_PARENTHESIS );
+	}
+
 	@Override
 	protected void renderSelectTupleComparison(
 			List<SqlSelection> lhsExpressions,
@@ -580,6 +655,23 @@ public class OracleSqlAstTranslator<T extends JdbcOperation> extends SqlAstTrans
 		else {
 			super.renderNull( literal );
 		}
+	}
+
+	@Override
+	protected void renderCasted(Expression expression) {
+		final var expressionType = expression.getExpressionType();
+		if ( expressionType != null && expressionType.getJdbcTypeCount() == 1 ) {
+			final var jdbcType = expressionType.getSingleJdbcMapping().getJdbcType();
+			// Oracle doesn't like casting to blob. The cast function takes care of that for the BLOB cast type,
+			// but not for other types which are stored as BLOB, like JSON
+			if ( jdbcType.getDdlTypeCode() == SqlTypes.BLOB && jdbcType.getCastType() != CastType.BLOB ) {
+				appendSql( "to_blob(" );
+				expression.accept( this );
+				appendSql( CLOSE_PARENTHESIS );
+				return;
+			}
+		}
+		super.renderCasted( expression );
 	}
 
 	@Override
