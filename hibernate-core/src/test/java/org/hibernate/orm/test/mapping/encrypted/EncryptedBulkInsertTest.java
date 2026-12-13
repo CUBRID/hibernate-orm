@@ -9,16 +9,11 @@ import jakarta.persistence.Table;
 
 import org.hibernate.annotations.Encrypted;
 import org.hibernate.cfg.AvailableSettings;
-import org.hibernate.dialect.MariaDBDialect;
-import org.hibernate.dialect.MySQLDialect;
-import org.hibernate.dialect.PostgreSQLDialect;
 import org.hibernate.dialect.OracleDialect;
-import org.hibernate.dialect.SQLServerDialect;
 import org.hibernate.testing.orm.junit.Jira;
 import org.hibernate.testing.orm.junit.DialectFeatureChecks;
 import org.hibernate.testing.orm.junit.RequiresDialectFeature;
 import org.hibernate.testing.orm.junit.DomainModel;
-import org.hibernate.testing.orm.junit.RequiresDialect;
 import org.hibernate.testing.orm.junit.ServiceRegistry;
 import org.hibernate.testing.orm.junit.SessionFactory;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
@@ -32,11 +27,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 @Jira("https://hibernate.atlassian.net/browse/HHH-21358")
 @RequiresDialectFeature(feature = DialectFeatureChecks.SupportsEncryption.class)
-@RequiresDialect(OracleDialect.class)
-@RequiresDialect(PostgreSQLDialect.class)
-@RequiresDialect(value = MySQLDialect.class, matchSubTypes = false)
-@RequiresDialect(value = MariaDBDialect.class, majorVersion = 11, minorVersion = 2)
-@RequiresDialect(value = SQLServerDialect.class, majorVersion = 14)
 @ServiceRegistry(settings = @Setting(name = AvailableSettings.ENCRYPTION_KEY, value = EncryptedAttributeTest.KEY))
 @DomainModel(annotatedClasses = {
 		EncryptedAttributeTest.Secret.class, EncryptedAttributeTest.GeneratedSecret.class, EncryptedBulkInsertTest.BulkSecret.class
@@ -80,6 +70,31 @@ public class EncryptedBulkInsertTest {
 	}
 
 	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
+	void updateWithSecondaryTable(SessionFactoryScope scope) {
+		scope.inTransaction( session -> {
+			for ( int i = 0; i < 2; i++ ) {
+				final var secret = new BulkSecret();
+				secret.text = "before";
+				secret.extra = "before";
+				secret.data = BYTES;
+				session.persist( secret );
+			}
+		} );
+		scope.inTransaction( session -> assertThat( session.createMutationQuery(
+				"update BulkSecret set text = :text, extra = :text"
+		).setParameter( "text", TEXT ).executeUpdate() ).isEqualTo( 2 ) );
+		assertBulkSecrets( scope );
+		scope.inSession( session -> {
+			final var ciphertext = session.createNativeQuery( "select extra from encrypted_bulk_extra", byte[].class )
+					.getResultList();
+			assertThat( ciphertext ).hasSize( 2 );
+			assertThat( ciphertext.get( 0 ) ).isNotEqualTo( ciphertext.get( 1 ) );
+		} );
+	}
+
+	@Test
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsIdentityColumns.class)
 	@SkipForDialect(dialectClass = OracleDialect.class, reason = "Oracle does not support INSERT SELECT with RETURNING")
 	void insertSelectWithIdentityAndSecondaryTable(SessionFactoryScope scope) {
 		scope.inTransaction( session -> session.persist( new EncryptedAttributeTest.Secret( 1, TEXT, BYTES ) ) );

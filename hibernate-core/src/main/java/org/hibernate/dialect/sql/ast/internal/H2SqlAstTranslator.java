@@ -142,6 +142,17 @@ public class H2SqlAstTranslator<T extends JdbcOperation> extends SqlAstTranslato
 	}
 
 	@Override
+	protected void renderSelectExpression(Expression expression) {
+		if ( isInsertSelectParameter( expression ) ) {
+			// H2 cannot infer the type of a parameter projected by a derived table.
+			renderCasted( expression );
+		}
+		else {
+			super.renderSelectExpression( expression );
+		}
+	}
+
+	@Override
 	protected void renderExpressionAsClauseItem(Expression expression) {
 		expression.accept( this );
 	}

@@ -1,5 +1,6 @@
 package org.hibernate.orm.test.mapping.encrypted;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -17,18 +18,13 @@ import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.annotations.Encrypted;
 import org.hibernate.annotations.OptimisticLocking;
 import org.hibernate.cfg.AvailableSettings;
-import org.hibernate.dialect.MariaDBDialect;
-import org.hibernate.dialect.MySQLDialect;
-import org.hibernate.dialect.PostgreSQLDialect;
 import org.hibernate.dialect.OracleDialect;
-import org.hibernate.dialect.SQLServerDialect;
 import org.hibernate.testing.orm.junit.Jira;
 import org.hibernate.testing.orm.junit.DialectFeatureChecks;
 import org.hibernate.testing.orm.junit.DomainModel;
 import org.hibernate.testing.orm.junit.Logger;
 import org.hibernate.testing.orm.junit.MessageKeyInspection;
 import org.hibernate.testing.orm.junit.MessageKeyWatcher;
-import org.hibernate.testing.orm.junit.RequiresDialect;
 import org.hibernate.testing.orm.junit.RequiresDialectFeature;
 import org.hibernate.testing.orm.junit.ServiceRegistry;
 import org.hibernate.testing.orm.junit.SessionFactory;
@@ -44,11 +40,6 @@ import static org.hibernate.annotations.OptimisticLockType.DIRTY;
 
 @Jira("https://hibernate.atlassian.net/browse/HHH-21358")
 @RequiresDialectFeature(feature = DialectFeatureChecks.SupportsEncryption.class)
-@RequiresDialect(OracleDialect.class)
-@RequiresDialect(PostgreSQLDialect.class)
-@RequiresDialect(value = MySQLDialect.class, matchSubTypes = false)
-@RequiresDialect(value = MariaDBDialect.class, majorVersion = 11, minorVersion = 2)
-@RequiresDialect(value = SQLServerDialect.class, majorVersion = 14)
 @ServiceRegistry(settings = {
 		@Setting(name = AvailableSettings.ENCRYPTION_KEY, value = EncryptedAttributeTest.KEY),
 		@Setting(name = AvailableSettings.STATEMENT_BATCH_SIZE, value = "5")
@@ -78,7 +69,8 @@ public class EncryptedAttributeTest {
 	}
 
 	@Test
-	void roundTripAndPredicates(SessionFactoryScope scope, MessageKeyWatcher bindLog) {
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
+	void roundTripAndPredicates(SessionFactoryScope scope, MessageKeyWatcher bindLog) throws Exception {
 		scope.inTransaction( session -> {
 			session.persist( new Secret( 1, TEXT, BYTES ) );
 			session.persist( new Secret( 2, TEXT, BYTES ) );
@@ -111,11 +103,18 @@ public class EncryptedAttributeTest {
 		} );
 		scope.inTransaction( session -> assertThat( session.find( Secret.class, 1 ).text ).isEqualTo( "changed" ) );
 		assertThat( bindLog.wasTriggered() ).isTrue();
+		final var encryptionKey = EncryptionTestSupport.encryptionKey( "encrypted_secret.secret_text" );
+		final var base64Key = Base64.getEncoder().encodeToString( encryptionKey );
 		assertThat( bindLog.getTriggeredMessages() ).allSatisfy( message -> assertThat( message )
-				.doesNotContain( KEY, Arrays.toString( Base64.getDecoder().decode( KEY ) ),
-						"0123456789abcdef0123456789abcdef" ) );
+				.doesNotContain(
+						KEY,
+						Arrays.toString( Base64.getDecoder().decode( KEY ) ),
+						"0123456789abcdef0123456789abcdef",
+						base64Key,
+						Arrays.toString( encryptionKey )
+				) );
 		assertThat( scope.getCollectingStatementInspector().getSqlQueries() )
-				.allSatisfy( sql -> assertThat( sql ).doesNotContain( KEY, "{hibernate-encrypted}" ) );
+				.allSatisfy( sql -> assertThat( sql ).doesNotContain( KEY, base64Key, "{hibernate-encrypted}" ) );
 		assertThat( scope.getSessionFactory().getProperties() ).doesNotContainValue( KEY );
 	}
 
@@ -184,6 +183,7 @@ public class EncryptedAttributeTest {
 	}
 
 	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
 	void bulkMutations(SessionFactoryScope scope) {
 		scope.inTransaction( session -> {
 			session.persist( new Secret( 1, "before", BYTES ) );
@@ -199,11 +199,49 @@ public class EncryptedAttributeTest {
 					.setParameter( "text", TEXT ).executeUpdate() ).isEqualTo( 1 );
 		} );
 		scope.inTransaction( session -> {
+			// A scalar subquery must not cache one ciphertext for both source rows.
+			final var ciphertexts = session.createNativeQuery(
+					"select secret_text from encrypted_secret where id in (1,2,11,12,30)",
+					byte[].class
+			).getResultList();
+			assertThat( ciphertexts.stream().map( ByteBuffer::wrap ) ).hasSize( 5 ).doesNotHaveDuplicates();
 			assertThat( session.find( Secret.class, 11 ).text ).isEqualTo( TEXT );
 			assertThat( session.find( Secret.class, 11 ).data ).isEqualTo( BYTES );
 			assertThat( session.find( Secret.class, 30 ).text ).isEqualTo( TEXT );
 			assertThat( session.createQuery( "select text from Secret", String.class ).getResultList() )
 					.hasSize( 5 ).containsOnly( TEXT );
+		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
+	void insertSelectWithConstantPlaintext(SessionFactoryScope scope) {
+		scope.inTransaction( session -> {
+			session.persist( new Secret( 1, null, null ) );
+			session.persist( new Secret( 2, null, null ) );
+		} );
+		// Only the id varies across the source rows. Both plaintexts are parameters.
+		// They must survive any casts in the derived table without truncation.
+		final var text = TEXT.repeat( 24 );
+		final var data = Arrays.copyOf( BYTES, 320 );
+		data[319] = 42;
+		scope.inTransaction( session -> assertThat( session.createMutationQuery(
+				"insert into Secret (id,text,data) select id+10,:text,:data from Secret"
+		).setParameter( "text", text ).setParameter( "data", data ).executeUpdate() ).isEqualTo( 2 ) );
+		scope.inTransaction( session -> {
+			for ( var column : List.of( "secret_text", "secret_data" ) ) {
+				final var ciphertexts = session.createNativeQuery(
+						"select " + column + " from encrypted_secret where id > 10",
+						byte[].class
+				).getResultList();
+				assertThat( ciphertexts ).hasSize( 2 );
+				assertThat( ciphertexts.get( 0 ) ).isNotEqualTo( ciphertexts.get( 1 ) );
+			}
+			assertThat( session.createQuery( "from Secret where id > 10", Secret.class ).getResultList() )
+					.hasSize( 2 ).allSatisfy( secret -> {
+						assertThat( secret.text ).isEqualTo( text );
+						assertThat( secret.data ).isEqualTo( data );
+					} );
 		} );
 	}
 
@@ -239,6 +277,7 @@ public class EncryptedAttributeTest {
 	}
 
 	@Test
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsIdentityColumns.class)
 	void identityAndSecondaryTable(SessionFactoryScope scope) {
 		final var secret = new GeneratedSecret();
 		secret.text = TEXT;
@@ -293,8 +332,8 @@ public class EncryptedAttributeTest {
 		assertThat( Arrays.equals( ciphertext.get( 0 ), ciphertext.get( 1 ) ) ).isFalse();
 		// Randomizing only a prefix must not disguise deterministic encryption
 		// of the actual value (for example, accidentally using MySQL's ECB mode).
-		assertThat( Arrays.copyOfRange( ciphertext.get( 0 ), 17, ciphertext.get( 0 ).length ) )
-				.isNotEqualTo( Arrays.copyOfRange( ciphertext.get( 1 ), 17, ciphertext.get( 1 ).length ) );
+		assertThat( Arrays.copyOfRange( ciphertext.get( 0 ), 18, ciphertext.get( 0 ).length ) )
+				.isNotEqualTo( Arrays.copyOfRange( ciphertext.get( 1 ), 18, ciphertext.get( 1 ).length ) );
 		assertThat( ciphertext ).allSatisfy( value -> {
 			assertThat( value ).isNotEqualTo( TEXT.getBytes( StandardCharsets.UTF_8 ) );
 			assertThat( value.length ).isGreaterThan( 16 );
@@ -311,7 +350,7 @@ public class EncryptedAttributeTest {
 		@Encrypted
 		@Column(name = "secret_text")
 		String text;
-		@Encrypted
+		@Encrypted(context = "Secret.données")
 		@Column(name = "secret_data")
 		byte[] data;
 
