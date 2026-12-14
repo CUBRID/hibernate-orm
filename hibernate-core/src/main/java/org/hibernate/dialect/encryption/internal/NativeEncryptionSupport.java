@@ -2,6 +2,7 @@ package org.hibernate.dialect.encryption.internal;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.util.HexFormat;
 import java.util.List;
 
@@ -46,10 +47,25 @@ import static org.hibernate.type.SqlTypes.VARBINARY;
 public enum NativeEncryptionSupport implements EncryptionSupport {
 	POSTGRESQL {
 		@Override
+		public String keyRotationTableQuery() {
+			return "select to_regclass(?) is not null";
+		}
+
+		@Override
+		public String keyRotationLockQuery(boolean release) {
+			// A transaction holding a row lock can itself prevent CREATE
+			// INDEX CONCURRENTLY from finishing its wait for old snapshots.
+			return "select pg_advisory_" + ( release ? "unlock" : "lock" )
+					+ "(cast(to_regclass(?) as oid)::bigint)";
+		}
+
+		@Override
 		public @Nonnull String encryptPattern(boolean binary, int keyVersion) {
-			return "decode('" + headerHex( keyVersion ) + "','hex')||" + ( binary
-					? "pgp_sym_encrypt_bytea(?1,cast(?2 as text),'cipher-algo=aes256')"
-					: "pgp_sym_encrypt(cast(?1 as text),cast(?2 as text),'cipher-algo=aes256')" );
+			// Hibernate supplies a derived 256-bit key, so keep the random salt
+			// but skip pgcrypto's password stretching for each value.
+			return header( keyVersion, "decode('", "','hex')" ) + "||"
+					+ ( binary ? "pgp_sym_encrypt_bytea(?1" : "pgp_sym_encrypt(cast(?1 as text)" )
+					+ ",cast(?2 as text),'cipher-algo=aes256,s2k-mode=1')";
 		}
 
 		@Override
@@ -59,7 +75,7 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 
 		@Override
 		public @Nonnull String headerMatchesPattern(int keyVersion) {
-			return "substr(?1,1,2)=decode('" + headerHex( keyVersion ) + "','hex')";
+			return "substr(?1,1,2)=" + header( keyVersion, "decode('", "','hex')" );
 		}
 
 		@Override
@@ -100,7 +116,7 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 			// A plain derived table can reuse one ciphertext for a whole bulk update.
 			// LATERAL evaluates encryption for each input row and LIMIT prevents
 			// merging the derived table into the query that uses the ciphertext twice.
-			final var body = "concat(unhex('" + headerHex( keyVersion ) + "'),cipher_.c_)";
+			final var body = "concat(" + header( keyVersion, "unhex('", "')" ) + ",cipher_.c_)";
 			return "(select concat(" + body + "," + aesMac( body )
 					+ ") from (select " + aesValue( binary ) + " v_) input_,"
 					+ " lateral (select aes_encrypt(concat(random_bytes(16),input_.v_),?2,unhex(repeat('00',16))) c_"
@@ -144,7 +160,7 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 			// JSON_TABLE gives both references to the ciphertext the same input.
 			// With UNHEX directly on the LONGTEXT column, MariaDB 13.0 truncates
 			// the result to 136 bytes in an insert-select from the target table.
-			final var body = "concat(unhex('" + headerHex( keyVersion ) + "'),unhex(substr(cipher_.c_,1)))";
+			final var body = "concat(" + header( keyVersion, "unhex('", "')" ) + ",unhex(substr(cipher_.c_,1)))";
 			return "case when ?1 is null then null else (select concat(" + body + "," + aesMac( body )
 					+ ") from json_table(json_array(hex(aes_encrypt(concat(random_bytes(16),"
 					+ aesValue( binary ) + "),?2,unhex(repeat('00',16)),'aes-256-cbc'"
@@ -186,6 +202,11 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 	},
 	COCKROACHDB {
 		@Override
+		public String keyRotationTableQuery() {
+			return POSTGRESQL.keyRotationTableQuery();
+		}
+
+		@Override
 		public @Nonnull String encryptPattern(boolean binary, int keyVersion) {
 			return encryptPattern( binary, keyVersion, "" );
 		}
@@ -198,8 +219,8 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 
 		private static String encryptPattern(boolean binary, int keyVersion, String restriction) {
 			final var value = binary ? "cast(?1 as bytes)" : "convert_to(cast(?1 as string),'UTF8')";
-			return "(select body_||hmac(body_,?3,'sha256') from (select decode('" + headerHex( keyVersion )
-					+ "','hex')||encrypt(gen_random_bytes(16)||" + value + ",?2,'aes-cbc') as body_"
+			return "(select body_||hmac(body_,?3,'sha256') from (select " + header( keyVersion, "decode('", "','hex')" )
+					+ "||encrypt(gen_random_bytes(16)||" + value + ",?2,'aes-cbc') as body_"
 					+ restriction + ") cipher_)";
 		}
 
@@ -236,6 +257,11 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 	},
 	ORACLE {
 		@Override
+		public KeyRotationLock getKeyRotationLock() {
+			return ORACLE_ROTATION_LOCK;
+		}
+
+		@Override
 		public int getColumnTypeCode() {
 			return VARBINARY;
 		}
@@ -254,7 +280,7 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 			// ROWNUM prevents view merging. A bound depending on the outer row
 			// also prevents scalar subquery caching for repeated plaintexts.
 			final var value = binary ? "?1" : "utl_i18n.string_to_raw(?1,'AL32UTF8')";
-			final var body = "utl_raw.concat(hextoraw('" + headerHex( keyVersion ) + "'),c_)";
+			final var body = "utl_raw.concat(" + header( keyVersion, "hextoraw('", "')" ) + ",c_)";
 			return "case when ?1 is null then null else (select utl_raw.concat(" + body + ","
 					+ oracleMac( body ) + ") from (select dbms_crypto.encrypt(utl_raw.concat("
 					+ "dbms_crypto.randombytes(16)," + value + ")," + ORACLE_CIPHER + ",?2," + ORACLE_IV
@@ -280,7 +306,7 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 
 		@Override
 		public @Nonnull String headerMatchesPattern(int keyVersion) {
-			return "utl_raw.substr(?1,1,2)=hextoraw('" + headerHex( keyVersion ) + "')";
+			return "utl_raw.substr(?1,1,2)=" + header( keyVersion, "hextoraw('", "')" );
 		}
 
 		@Override
@@ -300,7 +326,7 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 			// NEWID prevents SQL Server from evaluating encryption of a constant
 			// just once for a whole bulk statement. CRYPT_GEN_RANDOM supplies the
 			// prefix; the GUID is only an additional seed, not an encryption key.
-			final var body = "cast(0x" + headerHex( keyVersion ) + " as varbinary(max))+c_";
+			final var body = "cast(" + header( keyVersion, "0x", "" ) + " as varbinary(max))+c_";
 			return "(select " + body + "+" + sqlServerMac( body )
 					+ " from (select encryptbypassphrase(cast(?2 as nvarchar(44)),"
 					+ "crypt_gen_random(16,convert(varbinary(16),newid()))+" + sqlServerValue( binary )
@@ -325,7 +351,7 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 
 		@Override
 		public @Nonnull String headerMatchesPattern(int keyVersion) {
-			return "substring(?1,1,2)=0x" + headerHex( keyVersion );
+			return "substring(?1,1,2)=" + header( keyVersion, "0x", "" );
 		}
 
 		@Override
@@ -352,10 +378,38 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 
 	abstract String decryptPattern(boolean binary);
 
-	abstract String headerMatchesPattern(int keyVersion);
+	@Override
+	public abstract String headerMatchesPattern(int keyVersion);
 
 	/// The expression must depend on the column to avoid premature evaluation.
 	abstract String failurePattern(boolean binary);
+
+	// Keep the lock and its statement in one round trip. In particular, the
+	// schema tool runs the switch on an auto-commit connection.
+	private static final KeyRotationLock ORACLE_ROTATION_LOCK = new KeyRotationLock() {
+		@Override
+		public String readPhase(Connection connection, String lockTable, String query) throws SQLException {
+			// MAX returns null for a version mismatch instead of raising NO_DATA_FOUND.
+			final var sql = "begin lock table " + lockTable + " in share mode; "
+					+ "select max(upgrade_phase) into ? from (" + query + "); end;";
+			try ( var statement = connection.prepareCall( sql ) ) {
+				statement.registerOutParameter( 1, Types.VARCHAR );
+				statement.execute();
+				return statement.getString( 1 );
+			}
+		}
+
+		@Override
+		public int switchPhase(Connection connection, String lockTable, String update) throws SQLException {
+			final var sql = "begin lock table " + lockTable + " in exclusive mode; "
+					+ update + "; ? := sql%rowcount; end;";
+			try ( var statement = connection.prepareCall( sql ) ) {
+				statement.registerOutParameter( 1, Types.INTEGER );
+				statement.execute();
+				return statement.getInt( 1 );
+			}
+		}
+	};
 
 	// ENCRYPT_AES256 (8) + CHAIN_CBC (256) + PAD_PKCS5 (4096)
 	private static final String ORACLE_CIPHER = "4360";
@@ -367,9 +421,12 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 	}
 
 	/// The two header bytes as four hexadecimal digits
-	private static @Nonnull String headerHex(int keyVersion) {
+	private static @Nonnull String header(int keyVersion, String prefix, String suffix) {
+		if ( keyVersion == 0 ) {
+			return "?header";
+		}
 		final var hex = HexFormat.of();
-		return hex.toHexDigits( (byte) FORMAT_VERSION ) + hex.toHexDigits( (byte) keyVersion );
+		return prefix + hex.toHexDigits( (byte) FORMAT_VERSION ) + hex.toHexDigits( (byte) keyVersion ) + suffix;
 	}
 
 	private static @Nonnull String sqlServerType(boolean binary) {
@@ -408,7 +465,7 @@ public enum NativeEncryptionSupport implements EncryptionSupport {
 	}
 
 	private static @Nonnull String aesHeaderMatchesPattern(int keyVersion) {
-		return "left(?1,2)=unhex('" + headerHex( keyVersion ) + "')";
+		return "left(?1,2)=" + header( keyVersion, "unhex('", "')" );
 	}
 
 	/// @param failure an expression raising an error, which must depend on the value,

@@ -743,7 +743,7 @@ We must supply a randomly generated 256-bit master key in one of three ways:
 
 - as a Base64-encoded string specified via the setting `hibernate.encryption.key`,
 - from a Java `KeyStore` by specifying key aliases and either a file path and password or a `KeyStore.Builder`, or
-- by installing a custom link:{doc-javadoc-url}org/hibernate/encryption/spi/EncryptionKeyProvider.html[`EncryptionKeyProvider`].
+- by installing a custom link:{doc-javadoc-url}org/hibernate/encryption/spi/KeyManagementService.html[`KeyManagementService`].
 
 In a <<multitenancy,multi-tenant>> database, each tenant can have its own master key.
 
@@ -778,16 +778,20 @@ Only derived key material is sent to the database.
 | Configuration property name           | Purpose
 
 | link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_KEY_STORE[`hibernate.encryption.key_store`]  | Specifies a Java key store file path or a `KeyStore.Builder`
-| link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_KEY_ALIAS[`hibernate.encryption.key_alias`]  | Specifies the key store alias for shared data and the default alias for tenant data
-| link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_TENANT_KEY_ALIAS[`hibernate.encryption.tenant_key_alias`]  | Specifies the alias for tenant data, optionally using `{tenant}` for the tenant identifier
+| link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_KEY_ALIAS[`hibernate.encryption.key_alias`]  | Specifies the fixed key store alias for shared data and the default alias for tenant data
+| link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_TENANT_KEY_ALIAS[`hibernate.encryption.tenant_key_alias`]  | Specifies the alias pattern for tenant data, optionally using `{tenant}` for the tenant identifier
 | link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_KEY_STORE_PASSWORD[`hibernate.encryption.key_store_password`]  | Supplies the password for a key store file. Ignored for a `KeyStore.Builder`
 | link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_KEY[`hibernate.encryption.key`]  | Supplies the Base64 encoding of a randomly generated 32-byte master key
-| link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_KEY_PROVIDER[`hibernate.encryption.key_provider`]  | Specifies a custom `EncryptionKeyProvider` which takes precedence over the other settings
+| link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_KEY_MANAGEMENT_SERVICE[`hibernate.encryption.key_management_service`]  | Specifies a custom `KeyManagementService` which takes precedence over the other key sources
+| link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_KEY_VERSION[`hibernate.encryption.key_version`] | Specifies the current key version for the built-in implementations, by default 1. A custom service supplies its own versions
+| link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_NEXT_KEY[`hibernate.encryption.next_key`] | Supplies the Base64 encoding of the next master key during rotation
+| link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_NEXT_KEY_ALIAS[`hibernate.encryption.next_key_alias`] | Specifies the fixed alias of the next master key for shared data and the default for tenant data
+| link:{doc-javadoc-url}org/hibernate/cfg/EncryptionSettings.html#ENCRYPTION_NEXT_TENANT_KEY_ALIAS[`hibernate.encryption.next_tenant_key_alias`] | Specifies the next alias pattern for tenant data, optionally using `{tenant}` for the tenant identifier
 |===
 
 In a multitenant application, each tenant is automatically assigned distinct keys, even when all tenants share a single master key.
 With discriminator-based multi-tenancy, the tenant-specific keys are used only for entities with a `@TenantId`.
-We can give each tenant its own master key by specifying a separate key store alias for tenant data or by supplying a custom implementation of `EncryptionKeyProvider`.
+We can give each tenant its own master key by specifying a separate key store alias for tenant data or by supplying a custom implementation of `KeyManagementService`.
 
 [source,properties]
 ----
@@ -797,19 +801,64 @@ hibernate.encryption.tenant_key_alias=hibernate-{tenant}
 
 Here, the tenant `acme` uses the key named `hibernate-acme` to read and write its own data and the key named `hibernate` to read and write shared data.
 
+==== Online key rotation and re-encryption
+
+The schema management tooling provides a procedure that re-encrypts data with new keys, without interrupting execution of the application program.
+
+1. Execute the `beginKeyRotation` task, for example:
+
+   java -cp 'app.jar:lib/*' org.hibernate.tool.hbm2ddl.SchemaExport \
+        --unit=customers --action=begin-key-rotation
++
+This creates some database objects which will be used during migration.
+
+2. Roll out a change to the configuration of Hibernate, placing the system in _migration mode_.
+   For example, using Base64-encoded keys:
+
+    hibernate.encryption.key=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+    hibernate.encryption.next_key=ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=
+    hibernate.encryption.key_version=1
++
+Or, using a Java `KeyStore`:
++
+    hibernate.encryption.key_store=/etc/myapp/keys.p12
+    hibernate.encryption.key_store_password=s3cr3t!paSSword
+    hibernate.encryption.key_alias=old
+    hibernate.encryption.next_key_alias=new
+    hibernate.encryption.key_version=1
++
+The application program continues functioning correctly during migration.
+
+3. Execute the `executeKeyRotation` task, for example:
+
+   java -cp 'app.jar:lib/*' org.hibernate.tool.hbm2ddl.SchemaExport \
+        --unit=customers --action=execute-key-rotation
++
+This task re-encrypts existing data and recomputes blind indexes with the new key.
+If this step fails, run the task again with the same keys and versions.
+
+4. Roll out a change to the configuration of Hibernate, exiting _migration mode_ and retiring the previous key.
+   For example:
+
+    hibernate.encryption.key=ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=
+    hibernate.encryption.key_version=2
+
+5. Execute the `endKeyRotation` task, for example:
+
+   java -cp 'app.jar:lib/*' org.hibernate.tool.hbm2ddl.SchemaExport \
+        --unit=customers --action=end-key-rotation
+
+The last step is optional.
+It cleans up the database objects created in the first step.
+If these objects are never cleaned up, they are reused by the next key rotation.
+
 [TIP]
 ====
-If we need to periodically rotate the encryption key, we can use _envelope encryption_, where the master key is itself encrypted using a second key, called a _key encryption key_ (KEK).
+If we need to periodically rotate the encryption key without re-encrypting the data itself, we can use _envelope encryption_, where the master key is itself encrypted using a second key, called a _key encryption key_ (KEK).
 We can then rotate the KEK without re-encrypting any data in the database.
 For example, a Java `KeyStore` in the default PKCS12 format already encrypts each secret key using a key derived from a password.
 To rotate the KEK, we simply re-encrypt the key store entries using a new password, and supply the new password to Hibernate.
-Alternatively, a custom `EncryptionKeyProvider` may delegate encryption and decryption of the master key to an external key management service.
-====
-
-[NOTE]
-====
-A stronger form of key rotation implies periodic re-encryption of the live data with a new master key.
-The encryption format used by Hibernate includes a byte reserved for future use in key rotation, so that incremental key rotation can be added in a future release without any need for data migration.
+Alternatively, a custom `KeyManagementService` may delegate encryption and decryption of the master key to an external key management service.
 ====
 
 ==== Contextual keys and schema evolution

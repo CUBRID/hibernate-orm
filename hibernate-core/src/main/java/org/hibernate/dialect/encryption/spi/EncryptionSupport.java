@@ -1,5 +1,7 @@
 package org.hibernate.dialect.encryption.spi;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.List;
 
 import jakarta.annotation.Nonnull;
@@ -23,6 +25,39 @@ import static org.hibernate.type.SqlTypes.LONG32VARBINARY;
 @SPI({ SPI.Role.USE, SPI.Role.IMPLEMENT, SPI.Role.SUPPLY })
 public interface EncryptionSupport {
 
+	/**
+	 * SQL to test for the coordination table, given its rendered name.
+	 * By default the schema tool uses JDBC metadata.
+	 */
+	default @Nullable String keyRotationTableQuery() {
+		return null;
+	}
+
+	/**
+	 * SQL to acquire or release a session lock on the named coordination table.
+	 * By default Hibernate holds a row lock on a second connection.
+	 */
+	default @Nullable String keyRotationLockQuery(boolean release) {
+		return null;
+	}
+
+	/**
+	 * Optional locking strategy for databases without shared row locks.
+	 * The schema tool creates a separate, empty lock table for this strategy.
+	 * By default, writers lock the phase row directly.
+	 */
+	default @Nullable KeyRotationLock getKeyRotationLock() {
+		return null;
+	}
+
+	interface KeyRotationLock {
+		/** Take a shared transaction lock before running the query. Return null if no row matches. */
+		@Nullable String readPhase(Connection connection, String lockTable, String query) throws SQLException;
+
+		/** Take an exclusive transaction lock before running the update. Return its row count. */
+		int switchPhase(Connection connection, String lockTable, String update) throws SQLException;
+	}
+
 	/** The first byte of the stored value, also used to derive encryption and MAC keys. */
 	int FORMAT_VERSION = 1;
 
@@ -33,6 +68,10 @@ public interface EncryptionSupport {
 	 * keyed by the master key.
 	 */
 	enum KeyMaterial {
+		/** A complete two-byte header for a version selected at execution time. */
+		HEADER,
+		/** The unsigned version used by a database encryption function. */
+		KEY_VERSION,
 		/** The derived encryption key {@link #KEY} as Base64 text. */
 		BASE64_KEY,
 		/** The 32-byte encryption key with label {@code org.hibernate.encryption.enc.v1:}. */
@@ -69,9 +108,10 @@ public interface EncryptionSupport {
 	}
 
 	/**
-	 * The pattern encrypting the value {@code ?1} using the key with the given
-	 * version, between 1 and 255, and producing the complete stored value,
-	 * including the header, or null for a null value.
+	 * Encrypt the value {@code ?1} and produce the complete stored value
+	 * including the header, or null for a null value. Versions range from
+	 * 1 to 255. For a version determined at execution time, Hibernate passes
+	 * zero and binds {@code ?header} or {@code ?version} as a parameter.
 	 */
 	@Nonnull
 	String encryptPattern(boolean binary, int keyVersion);
@@ -91,6 +131,9 @@ public interface EncryptionSupport {
 	 * or an invalid authentication tag.
 	 */
 	String decryptPattern(boolean binary, int keyVersion);
+
+	/** A predicate matching the two header bytes of {@code ?1}. */
+	String headerMatchesPattern(int keyVersion);
 
 	/** The key material bound to the parameters {@code ?2}, {@code ?3}, and so on, in order. */
 	default List<KeyMaterial> getKeyMaterial() {

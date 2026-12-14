@@ -1,10 +1,15 @@
 package org.hibernate.sql.ast.internal.encryption;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.Map;
 
+import jakarta.transaction.Status;
+import jakarta.transaction.Synchronization;
+
 import org.hibernate.HibernateException;
-import org.hibernate.encryption.spi.EncryptionKeyProvider;
+import org.hibernate.encryption.spi.KeyManagementService;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 import org.hibernate.sql.ast.internal.encryption.EncryptionKeys.Request;
 
@@ -12,19 +17,48 @@ import org.hibernate.sql.ast.internal.encryption.EncryptionKeys.Request;
 /// Only the request may be retained by a cached query plan.
 public final class TenantEncryptionKeys {
 	private final Map<Request, Object> values = new HashMap<>();
-	private EncryptionKey tenantKey;
+	private DerivedKeys tenantKey;
+	private Boolean useNext;
+
+	// All encrypted writes in a transaction must use the same key.
+	boolean useNextKey(Connection connection, SharedSessionContractImplementor session) throws SQLException {
+		if ( useNext == null ) {
+			if ( !session.isTransactionInProgress() || connection.getAutoCommit() ) {
+				throw new HibernateException( "Encrypted writes during a key rotation require a transaction" );
+			}
+			final var factory = session.getFactory();
+			final var rotation = factory.getEncryptionKeys().rotation( session.getTenantIdentifier() );
+			final boolean next = rotation.useNextKey( connection, factory );
+			session.getTransactionCoordinator().getLocalSynchronizations()
+					.registerSynchronization( new Synchronization() {
+						@Override
+						public void beforeCompletion() {
+						}
+
+						@Override
+						public void afterCompletion(int status) {
+							useNext = null;
+							if ( status == Status.STATUS_COMMITTED ) {
+								rotation.afterCommit( next );
+							}
+						}
+					} );
+			useNext = next;
+		}
+		return useNext;
+	}
 
 	Object resolve(Request request, SharedSessionContractImplementor session) {
 		final var cached = values.get( request );
 		if ( cached != null ) {
 			return cached;
 		}
-		final var value = tenantKey( session ).material( request.material(), request.context() );
+		final var value = tenantKey( session ).material( request );
 		values.put( request, value );
 		return value;
 	}
 
-	private EncryptionKey tenantKey(SharedSessionContractImplementor session) {
+	private DerivedKeys tenantKey(SharedSessionContractImplementor session) {
 		if ( tenantKey == null ) {
 			if ( session.isRootTenant() ) {
 				throw new HibernateException( "A root tenant cannot access tenant-specific @Encrypted attributes" );
@@ -33,8 +67,8 @@ public final class TenantEncryptionKeys {
 			if ( tenant == null ) {
 				throw new HibernateException( "Tenant-specific encryption requires a tenant identifier" );
 			}
-			final var provider = session.getFactory().getServiceRegistry().requireService( EncryptionKeyProvider.class );
-			tenantKey = EncryptionKey.of( provider, tenant );
+			final var kms = session.getFactory().getServiceRegistry().requireService( KeyManagementService.class );
+			tenantKey = new DerivedKeys( kms, tenant );
 		}
 		return tenantKey;
 	}

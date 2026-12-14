@@ -11,12 +11,12 @@ import jakarta.annotation.Nullable;
 import org.hibernate.AssertionFailure;
 import org.hibernate.MappingException;
 import org.hibernate.dialect.encryption.spi.EncryptionSupport.KeyMaterial;
-import org.hibernate.encryption.spi.EncryptionKeyProvider;
+import org.hibernate.encryption.spi.KeyManagementService;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.hibernate.dialect.encryption.spi.EncryptionSupport.FORMAT_VERSION;
 
-/// The master key supplied by the [EncryptionKeyProvider] or a key derived for one tenant.
+/// The master key supplied by the [KeyManagementService] or a key derived for one tenant.
 /// Only the [key material][KeyMaterial] derived from it is bound to JDBC parameters.
 public final class EncryptionKey {
 	private static final String TENANT_KEY_INFO = "org.hibernate.encryption.tenant:";
@@ -31,15 +31,12 @@ public final class EncryptionKey {
 		this.masterKey = new SecretKeySpec( masterKey, "HmacSHA256" );
 	}
 
-	/// The shared master key or the key derived for the given tenant.
-	static EncryptionKey of(EncryptionKeyProvider provider, @Nullable String tenantIdentifier) {
-		final byte[] key = provider.getKey( tenantIdentifier );
-		//noinspection ConstantValue
-		if ( key == null || key.length != 32 ) {
-			throw new MappingException( "@Encrypted requires a 32-byte key, but " + provider.getClass().getName()
-					+ " supplied " + ( key == null ? "no key" : "a " + key.length + "-byte key" ) );
+	static EncryptionKey of(byte[] bytes, @Nullable String tenantIdentifier) {
+		if ( bytes == null || bytes.length != 32 ) {
+			throw new MappingException( "@Encrypted requires a 32-byte key, but the key management service supplied "
+					+ ( bytes == null ? "no key" : "a " + bytes.length + "-byte key" ) );
 		}
-		final var masterKey = new EncryptionKey( key );
+		final var masterKey = new EncryptionKey( bytes );
 		return tenantIdentifier == null ? masterKey
 				: new EncryptionKey( masterKey.derive( TENANT_KEY_INFO, tenantIdentifier ) );
 	}
@@ -47,6 +44,7 @@ public final class EncryptionKey {
 	/// The key material to bind as binary data or Base64 text.
 	Object material(KeyMaterial material, String context) {
 		final var key = switch ( material ) {
+			case HEADER, KEY_VERSION -> throw new AssertionFailure( "Unexpected key header" );
 			case KEY, BASE64_KEY -> derive( ENCRYPTION_KEY_INFO, context );
 			case MAC_KEY, MAC_INNER_KEY, MAC_OUTER_KEY -> derive( MAC_KEY_INFO, context );
 			case INDEX_KEY, INDEX_INNER_KEY, INDEX_OUTER_KEY -> derive( INDEX_KEY_INFO, context );
