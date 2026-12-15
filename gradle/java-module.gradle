@@ -134,6 +134,9 @@ dependencies {
 	else if ( db.startsWith( 'altibase' ) ) {
 		testRuntimeOnly dbLibs.altibase
 	}
+	else if ( db.startsWith( 'cubrid' ) ) {
+		testRuntimeOnly dbLibs.cubrid
+	}
 	else if ( db.startsWith( 'informix' ) ) {
 		testRuntimeOnly dbLibs.informix
 	}

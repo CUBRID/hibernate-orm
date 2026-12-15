@@ -962,12 +962,32 @@ informix_12_10() {
     fi
 }
 
+cubrid() {
+    $CONTAINER_CLI rm -f -v cubrid || true
+    # CUBRID waits for a lock until the broker drops the idle holder after 300 seconds, so cut the wait short
+    $CONTAINER_CLI run --name cubrid -e CUBRID_DB=hibernate_orm -e CUBRID_USER=hibernate_orm_test -e CUBRID_PASSWORD=hibernate_orm_test -e CUBRID_LOCALE=en_US.utf8 -e CUBRID_LOCK_TIMEOUT=30s -p 33000:33000 -d ${DB_IMAGE_CUBRID:-docker.io/cubrid/cubrid:11.4}
+    # Give the container some time to start
+    n=0
+    until $CONTAINER_CLI exec cubrid csql -u hibernate_orm_test -p hibernate_orm_test hibernate_orm -c 'SELECT 1' > /dev/null 2>&1
+    do
+        n=$((n+1))
+        if [ "$n" -ge 30 ]; then
+          echo "CUBRID failed to start and configure after 150 seconds"
+          exit 1
+        fi
+        echo "Waiting for CUBRID to start..."
+        sleep 5
+    done
+    echo "CUBRID successfully started"
+}
+
 if [ -z ${1} ]; then
     echo "No db name provided"
     echo "Provide one of:"
     echo -e "\tcockroachdb"
     echo -e "\tcockroachdb_23_1"
     echo -e "\tcockroachdb_22_2"
+    echo -e "\tcubrid"
     echo -e "\tdb2"
     echo -e "\tdb2_11_5"
     echo -e "\tdb2_10_5"
