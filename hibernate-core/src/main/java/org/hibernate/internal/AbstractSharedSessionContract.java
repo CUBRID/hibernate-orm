@@ -20,6 +20,7 @@ import jakarta.persistence.criteria.CriteriaStatement;
 import jakarta.persistence.metamodel.Metamodel;
 import jakarta.persistence.sql.EntityMapping;
 import jakarta.persistence.sql.ResultSetMapping;
+import org.hibernate.Batch;
 import org.hibernate.CacheMode;
 import org.hibernate.EntityNameResolver;
 import org.hibernate.StatementObserver;
@@ -38,6 +39,8 @@ import org.hibernate.Transaction;
 import org.hibernate.UnknownEntityTypeException;
 import org.hibernate.binder.internal.TenantIdBinder;
 import org.hibernate.boot.spi.SessionFactoryOptions;
+import org.hibernate.batch.internal.BatchImpl;
+import org.hibernate.batch.internal.BatchRegistry;
 import org.hibernate.bytecode.enhance.spi.interceptor.SessionAssociationMarkers;
 import org.hibernate.cache.spi.CacheTransactionSynchronization;
 import org.hibernate.dialect.Dialect;
@@ -50,7 +53,9 @@ import org.hibernate.engine.creation.internal.SharedStatelessSessionBuilderImpl;
 import org.hibernate.engine.creation.internal.options.SharedStatefulOptions;
 import org.hibernate.engine.creation.internal.options.SharedStatelessOptions;
 import org.hibernate.engine.config.spi.ConfigurationService;
+import org.hibernate.engine.extension.internal.AbstractExtensible;
 import org.hibernate.engine.extension.spi.Extension;
+import org.hibernate.engine.extension.spi.ExtensionIntegration;
 import org.hibernate.engine.extension.spi.ExtensionIntegrationContext;
 import org.hibernate.engine.extension.spi.ExtensionIntegrationService;
 import org.hibernate.engine.internal.SessionEventListenerManagerImpl;
@@ -188,7 +193,7 @@ import static org.hibernate.query.sqm.internal.SqmUtil.verifyIsSelectStatement;
  *
  * @author Steve Ebersole
  */
-abstract class AbstractSharedSessionContract
+abstract class AbstractSharedSessionContract extends AbstractExtensible
 		implements SharedSessionContractImplementor, ExtensionIntegrationContext {
 
 	@Nonnull
@@ -225,6 +230,7 @@ abstract class AbstractSharedSessionContract
 
 	private final boolean autoJoinTransactions;
 	private final boolean isTransactionCoordinatorShared;
+	private transient BatchRegistry batchRegistry;
 	/// The session whose transaction this session shares, if any. A changeset
 	/// belongs to a transaction, so its identifier, and the history and audit
 	/// work pending for it, are held by the session which owns the transaction.
@@ -277,9 +283,6 @@ abstract class AbstractSharedSessionContract
 	private transient ExceptionConverter exceptionConverter;
 	@Nullable
 	private transient SessionAssociationMarkers sessionAssociationMarkers;
-
-	@Nonnull
-	private transient final Map<Class<?>, Object> extensions;
 
 	AbstractSharedSessionContract(SessionFactoryImpl factory, SessionCreationOptions options) {
 		this.factory = factory;
@@ -361,14 +364,7 @@ abstract class AbstractSharedSessionContract
 					.buildTransactionCoordinator( jdbcCoordinator, this );
 		}
 
-		extensions = new HashMap<>();
-		for ( var integration : factory.getServiceRegistry()
-				.requireService( ExtensionIntegrationService.class )
-				.extensionIntegrations() ) {
-			extensions.put( integration.getExtensionType(),
-					integration.createExtension( this ) );
-		}
-
+		initializeExtensions();
 		rowLevelSecurityEnabled = isRowLevelSecurityEnabled();
 	}
 
@@ -1059,6 +1055,7 @@ abstract class AbstractSharedSessionContract
 	public void close() {
 		checkSessionReentrancy();
 		if ( !closed || waitingForAutoClose ) {
+			abandonOpenBatches();
 			try {
 				delayedAfterCompletion();
 			}
@@ -1796,6 +1793,54 @@ abstract class AbstractSharedSessionContract
 	public MutationQuery createMutationQuery(String hql) {
 		checksBeforeQueryCreation();
 		return buildHqlMutationQuery( hql, interpretHql( hql ) );
+	}
+
+	@Override
+	@Nonnull
+	public Batch createBatch(@Nonnull String hql, Batch.Option... options) {
+		checksBeforeQueryCreation();
+		final var query = (MutationQueryImpl<?>) buildHqlMutationQuery( hql, interpretHql( hql ) );
+		return BatchImpl.create( query, options, this, batchRegistry() );
+	}
+
+	@Override
+	@Nonnull
+	public Batch createBatch(@Nonnull CriteriaStatement<?> criteriaStatement, Batch.Option... options) {
+		checksBeforeQueryCreation();
+		final var query = new MutationQueryImpl<>( (SqmDmlStatement<?>) criteriaStatement, this );
+		applyQuerySettingsAndHints( query );
+		return BatchImpl.create( query, options, this, batchRegistry() );
+	}
+
+	private BatchRegistry batchRegistry() {
+		if ( batchRegistry == null ) {
+			batchRegistry = new BatchRegistry();
+		}
+		return batchRegistry;
+	}
+
+	/**
+	 * End any {@link Batch} which is still open, and, if there was one, abandon
+	 * the work of the transaction, since rows of the batch which were already
+	 * sent to the database must not be kept.
+	 */
+	protected final void abandonOpenBatches() {
+		if ( batchRegistry != null && batchRegistry.endAll() ) {
+			try {
+				if ( isTransactionInProgress() ) {
+					if ( isTransactionCoordinatorShared || factory.transactionCoordinatorBuilder.isJta() ) {
+						// A stateless session's markForRollbackOnly() is a no-op.
+						accessTransaction().markRollbackOnly();
+					}
+					else {
+						accessTransaction().rollback();
+					}
+				}
+			}
+			catch (RuntimeException e) {
+				SESSION_LOGGER.warn( "Unable to roll back transaction with open Batch when closing session", e );
+			}
+		}
 	}
 
 	private <T> MutationQueryImplementor<T> buildHqlMutationQuery(String hql, HqlInterpretation<T> interpretation) {
@@ -2613,9 +2658,16 @@ abstract class AbstractSharedSessionContract
 		return sessionAssociationMarkers;
 	}
 
-	@Override
-	public <E extends Extension> E getExtension(Class<E> extension) {
-		return extension.cast( extensions.get( extension ) );
+	private void initializeExtensions() {
+		for ( var integration : factory.getServiceRegistry()
+				.requireService( ExtensionIntegrationService.class )
+				.extensionIntegrations() ) {
+			initializeExtension( integration );
+		}
+	}
+
+	private <E extends Extension> void initializeExtension(ExtensionIntegration<E> integration) {
+		createExtension( integration.getExtensionType(), () -> integration.createExtension( this ) );
 	}
 
 	@Serial
@@ -2683,6 +2735,7 @@ abstract class AbstractSharedSessionContract
 		entityNameResolver = new CoordinatingEntityNameResolver( factory, interceptor, this );
 
 		changesetIdSupplier = initializeChangesetIdSupplier( factory );
+		initializeExtensions();
 	}
 
 	protected static CacheRetrieveMode determineCacheRetrieveMode(Map<String, Object> settings) {

@@ -10,12 +10,17 @@ import jakarta.transaction.Synchronization;
 
 import org.hibernate.HibernateException;
 import org.hibernate.encryption.spi.KeyManagementService;
+import org.hibernate.engine.extension.spi.Extension;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 import org.hibernate.sql.ast.internal.encryption.EncryptionKeys.Request;
 
 /// Derived keys for the lifetime of a stateful or stateless session.
 /// Only the request may be retained by a cached query plan.
-public final class TenantEncryptionKeys {
+final class SessionEncryptionKeys implements Extension {
+	static SessionEncryptionKeys get(SharedSessionContractImplementor session) {
+		return session.getOrCreateExtension( SessionEncryptionKeys.class, SessionEncryptionKeys::new );
+	}
+
 	private final Map<Request, Object> values = new HashMap<>();
 	private DerivedKeys tenantKey;
 	private Boolean useNext;
@@ -27,7 +32,9 @@ public final class TenantEncryptionKeys {
 				throw new HibernateException( "Encrypted writes during a key rotation require a transaction" );
 			}
 			final var factory = session.getFactory();
-			final var rotation = factory.getEncryptionKeys().rotation( session.getTenantIdentifier() );
+			final var keys = factory.getExtension( EncryptionKeys.class );
+			assert keys != null;
+			final var rotation = keys.rotation( session.getTenantIdentifier() );
 			final boolean next = rotation.useNextKey( connection, factory );
 			session.getTransactionCoordinator().getLocalSynchronizations()
 					.registerSynchronization( new Synchronization() {

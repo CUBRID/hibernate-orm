@@ -23,7 +23,7 @@ import org.hibernate.bytecode.enhance.spi.interceptor.SessionAssociationMarkers;
 import org.hibernate.cache.spi.CacheTransactionSynchronization;
 import org.hibernate.collection.spi.PersistentCollection;
 import org.hibernate.dialect.Dialect;
-import org.hibernate.engine.extension.spi.Extension;
+import org.hibernate.engine.extension.spi.Extensible;
 import org.hibernate.engine.jdbc.LobCreationContext;
 import org.hibernate.engine.jdbc.spi.JdbcCoordinator;
 import org.hibernate.engine.jdbc.spi.JdbcServices;
@@ -79,7 +79,7 @@ import java.util.function.Supplier;
  * @author Steve Ebersole
  */
 public interface SharedSessionContractImplementor
-		extends SharedSessionContract, JdbcSessionOwner, Options, LobCreationContext, WrapperOptions {
+		extends SharedSessionContract, JdbcSessionOwner, Options, LobCreationContext, WrapperOptions, Extensible {
 
 	/**
 	 * Obtain the {@linkplain SessionFactoryImplementor factory} which created this session.
@@ -793,17 +793,5 @@ public interface SharedSessionContractImplementor
 	@Override
 	@Nonnull
 	<T> NativeQueryImplementor<T> createNativeQuery(@Nonnull String sql, @Nonnull ResultSetMapping<T> resultSetMapping);
-
-	/**
-	 * Allows accessing session scoped extension storages of the particular session instance.
-	 * <p>
-	 * Extensions first had to be registered with the {@link org.hibernate.SessionFactory}
-	 *
-	 * @param extension The extension storage attached to the current session.
-	 * if the current session does not yet have the particular storage type attached to this session.
-	 * @param <E> The type of the extension storage.
-	 */
-	@Incubating(since = "7.4")
-	<E extends Extension> E getExtension(Class<E> extension);
 
 }

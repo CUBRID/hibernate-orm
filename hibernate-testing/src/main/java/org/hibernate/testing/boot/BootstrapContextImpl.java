@@ -1,5 +1,6 @@
 package org.hibernate.testing.boot;
 
+import jakarta.annotation.Nonnull;
 import org.hibernate.boot.CacheRegionDefinition;
 import org.hibernate.boot.archive.spi.ArchiveDescriptorFactory;
 import org.hibernate.boot.internal.MetadataBuilderImpl;
@@ -12,6 +13,7 @@ import org.hibernate.boot.spi.BootstrapContext;
 import org.hibernate.boot.spi.ClassLoaderAccess;
 import org.hibernate.boot.spi.MetadataBuildingOptions;
 import org.hibernate.engine.config.spi.ConfigurationService;
+import org.hibernate.engine.extension.spi.Extension;
 import org.hibernate.jpa.spi.MutableJpaCompliance;
 import org.hibernate.metamodel.internal.ManagedTypeRepresentationResolverStandard;
 import org.hibernate.metamodel.spi.ManagedTypeRepresentationResolver;
@@ -20,7 +22,6 @@ import org.hibernate.query.sqm.function.SqmFunctionDescriptor;
 import org.hibernate.query.sqm.function.SqmFunctionRegistry;
 import org.hibernate.resource.beans.spi.BeanInstanceProducer;
 import org.hibernate.resource.beans.spi.ManagedBeanRegistry;
-import org.hibernate.sql.ast.internal.encryption.EncryptionTransformer;
 import org.hibernate.type.BasicType;
 import org.hibernate.type.descriptor.java.JavaType;
 import org.hibernate.type.descriptor.jdbc.JdbcType;
@@ -28,7 +29,7 @@ import org.hibernate.type.spi.TypeConfiguration;
 
 import java.util.Collection;
 import java.util.Map;
-import java.util.Set;
+import java.util.function.Supplier;
 
 
 /**
@@ -62,8 +63,13 @@ public class BootstrapContextImpl implements BootstrapContext, AutoCloseable {
 	}
 
 	@Override
-	public Set<EncryptionTransformer> getEncryptionTransformers() {
-		return delegate.getEncryptionTransformers();
+	public <E extends Extension> E getExtension(@Nonnull Class<E> extension) {
+		return delegate.getExtension( extension );
+	}
+
+	@Override
+	public <E extends Extension> @Nonnull E getOrCreateExtension(@Nonnull Class<E> extension, @Nonnull Supplier<? extends E> creator) {
+		return delegate.getOrCreateExtension( extension, creator );
 	}
 
 	@Override
