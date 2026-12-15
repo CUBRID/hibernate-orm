@@ -178,7 +178,8 @@ public class SharedDriverManagerConnectionProviderImpl extends DriverManagerConn
 	}
 
 	public void onDefaultTimeZoneChange() {
-		if ( "org.h2.Driver".equals( config.driverClassName ) || "org.hsqldb.jdbc.JDBCDriver".equals( config.driverClassName ) ) {
+		if ( "org.h2.Driver".equals( config.driverClassName ) || "org.hsqldb.jdbc.JDBCDriver".equals( config.driverClassName )
+				|| "cubrid.jdbc.driver.CUBRIDDriver".equals( config.driverClassName ) ) {
 			// Clear the connection pool to avoid issues with drivers that initialize the session TZ to the system TZ
 			super.stop();
 		}
