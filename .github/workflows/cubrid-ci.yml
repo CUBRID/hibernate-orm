@@ -1,0 +1,188 @@
+name: CUBRID CI
+run-name: "CUBRID CI (Hibernate 6.6): ${{ github.ref_name }}"
+
+# The CUBRID CI of main, adapted to the 6.6 build, which has no CUBRID support of its own.
+#
+# The 6.6 tests know nothing of CUBRID's limits, so many of them fail. A run says something
+# only when compared with another one, so every push is compared with the last push to
+# 6.6-cubrid-ci, which runs the dialect as 6.6 ships it.
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      gradle-args:
+        description: 'Gradle tasks and filters to run against CUBRID'
+        required: false
+        default: 'check -x checkstyleMain'
+
+permissions: {}
+
+jobs:
+  test:
+    name: CUBRID ${{ matrix.cubrid-version }}
+    runs-on: ubuntu-latest
+    # Gradle writes the results of a module only when all its tests are done, so a job cut short loses them
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cubrid-version: "10.2", image: "docker.io/cubrid/cubrid:10.2" }
+          - { cubrid-version: "11.0", image: "docker.io/cubrid/cubrid:11.0" }
+          - { cubrid-version: "11.2", image: "docker.io/cubrid/cubrid:11.2" }
+          - { cubrid-version: "11.3", image: "docker.io/cubrid/cubrid:11.3" }
+          - { cubrid-version: "11.4", image: "docker.io/cubrid/cubrid:11.4" }
+          # The development build, tested with the driver shipped inside it rather than
+          # the released one, so an engine or driver regression surfaces before release.
+          - { cubrid-version: "Nightly", image: "ghcr.io/srltas/cubrid-nightly:latest", bundled-driver: true }
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Reclaim disk space
+        run: .github/ci-prerequisites.sh
+      - name: Start CUBRID ${{ matrix.cubrid-version }}
+        run: DB_IMAGE_CUBRID=${{ matrix.image }} ./docker_db.sh cubrid
+      - name: Take the JDBC driver from the image
+        if: matrix.bundled-driver
+        # `cubrid_jdbc.jar` is a stable symlink whose target carries the driver version,
+        # and that target is already named the way a flatDir repository expects. The
+        # released driver is a different version, so without the catalog edit the build
+        # would resolve that one from Maven Central instead of the one extracted here.
+        run: |
+          set -euo pipefail
+          jar=$(docker exec cubrid sh -lc 'readlink -f "$CUBRID"/jdbc/cubrid_jdbc.jar')
+          version=${jar##*/cubrid-jdbc-}
+          version=${version%.jar}
+          mkdir -p "$RUNNER_TEMP/cubrid-jdbc"
+          docker cp "cubrid:$jar" "$RUNNER_TEMP/cubrid-jdbc/cubrid-jdbc-$version.jar"
+          sed -i "s/version \"cubrid\", \".*\"/version \"cubrid\", \"$version\"/" settings.gradle
+          echo "ADDITIONAL_REPO=$RUNNER_TEMP/cubrid-jdbc" >> "$GITHUB_ENV"
+          echo "driver $version"
+      - name: Set up Java 17
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Run tests
+        run: |
+          read -ra gradle_args <<< "$GRADLE_ARGS"
+          # The JDK versions are explicit because the build skips the tests with records otherwise.
+          # hibernate-core always has known CUBRID failures, so keep going to run the other modules too
+          ./gradlew -Igradle/init.gradle "${gradle_args[@]}" -Pdb=cubrid -Pmain.jdk.version=17 -Ptest.jdk.version=17 \
+            -Plog-test-progress=true --stacktrace --continue
+        shell: bash
+        env:
+          GRADLE_ARGS: ${{ inputs.gradle-args || 'check -x checkstyleMain' }}
+          MIRROR_MAVEN_CENTRAL_URL: "https://maven-central.storage-download.googleapis.com/maven2/"
+          MIRROR_MAVEN_CENTRAL_FALLBACK: "true"
+          # CUBRID runs the whole suite in one test JVM, which on main outgrew the default metaspace limit
+          ORG_GRADLE_PROJECT_toolchain.launcher.jvmargs: "-Dlog4j2.disableJmx=true -Xmx2g -XX:MaxMetaspaceSize=1g -XX:+HeapDumpOnOutOfMemoryError -Duser.language=en -Duser.country=US -Duser.timezone=UTC -Dfile.encoding=UTF-8"
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: test-results-${{ matrix.cubrid-version }}
+          path: '**/target/test-results/**/*.xml'
+          if-no-files-found: warn
+      - name: Record the environment
+        id: environment
+        if: always()
+        shell: bash
+        run: |
+          set +eo pipefail
+          engine=$(docker exec cubrid sh -lc cubrid_rel 2>/dev/null | sed -n 's/^CUBRID [^(]*(\([^)]*\)).*/\1/p' | head -n 1)
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" 2>/dev/null)
+          driver=$(sed -n 's/.*version "cubrid", "\(.*\)"$/\1/p' settings.gradle)
+          jdk=$(java -version 2>&1 | head -n 1)
+          {
+            echo "engine=${engine:-unknown}"
+            echo "digest=${digest#*@}"
+            echo "driver=${driver:-unknown}"
+            echo "jdk=${jdk:-unknown}"
+            echo "commit=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          IMAGE: ${{ matrix.image }}
+      - name: Summarize the results
+        if: always()
+        run: >
+          python3 .github/cubrid-ci/collect.py --version "$VERSION" --root . --out "cubrid-results-$VERSION.json"
+          --run-id "$GITHUB_RUN_ID" --image "$IMAGE" --engine "$ENGINE" --digest "$DIGEST" --driver "$DRIVER"
+          --driver-source "$DRIVER_SOURCE" --runner "$ImageOS $ImageVersion" --jdk "$JDK" --commit "$COMMIT"
+        env:
+          VERSION: ${{ matrix.cubrid-version }}
+          IMAGE: ${{ matrix.image }}
+          ENGINE: ${{ steps.environment.outputs.engine }}
+          DIGEST: ${{ steps.environment.outputs.digest }}
+          DRIVER: ${{ steps.environment.outputs.driver }}
+          DRIVER_SOURCE: ${{ matrix.bundled-driver && 'image' || 'maven' }}
+          JDK: ${{ steps.environment.outputs.jdk }}
+          COMMIT: ${{ steps.environment.outputs.commit }}
+      - name: Upload the results summary
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cubrid-results-${{ matrix.cubrid-version }}
+          path: cubrid-results-${{ matrix.cubrid-version }}.json
+          retention-days: 30
+
+  report:
+    name: Report
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/cubrid-ci
+      - name: Download the results of this run
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # 8.0.2
+        with:
+          pattern: cubrid-results-*
+          path: results
+          merge-multiple: true
+      - name: Find the previous run of the shipped dialect
+        run: .github/cubrid-ci/baseline.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS_DIR: results
+      - name: Write the report
+        run: |
+          python3 .github/cubrid-ci/report.py --results-dir results --out-dir out \
+            --baseline baseline/cubrid-report-state.json --compare compare.json \
+            --expect "$EXPECT" --date "$(TZ=Asia/Seoul date +%F)" \
+            --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL" --repo-url "$REPO_URL"
+          # GitHub drops a summary over 1 MiB, which the list of failing tests can reach here
+          if [ "$(wc -c < out/summary.md)" -lt 1000000 ]; then
+            cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            cat out/issue.md >> "$GITHUB_STEP_SUMMARY"
+            echo "The list is too long for this page: see summary.md in the cubrid-report-state artifact." >> "$GITHUB_STEP_SUMMARY"
+          fi
+        env:
+          # keep in step with the versions of the test matrix
+          EXPECT: "10.2,11.0,11.2,11.3,11.4,Nightly"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+      - name: Keep the state for the next run
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cubrid-report-state
+          path: |
+            out/cubrid-report-state.json
+            out/summary.md
+          retention-days: 90
+      - name: Fail when results are missing
+        run: |
+          if [ "$(cat out/incomplete.txt)" = "true" ]; then
+            echo "::error::Some CUBRID versions produced no results or lost a module, see the report"
+            exit 1
+          fi
