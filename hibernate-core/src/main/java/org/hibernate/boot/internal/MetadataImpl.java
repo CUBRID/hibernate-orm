@@ -32,6 +32,9 @@ import org.hibernate.boot.spi.MetadataImplementor;
 import org.hibernate.boot.spi.SessionFactoryBuilderFactory;
 import org.hibernate.boot.spi.SessionFactoryBuilderImplementor;
 import org.hibernate.boot.spi.SessionFactoryBuilderService;
+import org.hibernate.bytecode.enhance.internal.EnhancementCapabilityCheck;
+import org.hibernate.bytecode.enhance.internal.EnhancementVersionCheck;
+import org.hibernate.bytecode.enhance.internal.agent.AgentEnhancementReport;
 import org.hibernate.engine.config.spi.ConfigurationService;
 import org.hibernate.engine.spi.FilterDefinition;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
@@ -502,6 +505,52 @@ public class MetadataImpl implements MetadataImplementor, Serializable {
 			collectionBinding.validate( this );
 			validateFilters( collectionBinding.getFilters(), "Collection", collectionBinding.getRole() );
 			validateFilters( collectionBinding.getManyToManyFilters(), "Collection", collectionBinding.getRole() );
+		}
+
+		final var javaClasses = collectJavaClasses();
+		if ( AgentEnhancementReport.isAgentActive() ) {
+			// before the checks, which could fail only as a result of what this reports
+			AgentEnhancementReport.report( javaClasses );
+		}
+		EnhancementVersionCheck.verify( javaClasses );
+		EnhancementCapabilityCheck.verify( getEntityBindings() );
+	}
+
+	/**
+	 * The Java classes of the entities, mapped superclasses, and embeddables of this model,
+	 * leaving out any which cannot be loaded.
+	 */
+	private Set<Class<?>> collectJavaClasses() {
+		final var classes = new HashSet<Class<?>>();
+		for ( var entityBinding : getEntityBindings() ) {
+			try {
+				addIfNotNull( classes, entityBinding.getMappedClass() );
+			}
+			catch (MappingException e) {
+				// A class which cannot be loaded is not in use, enhanced or not.
+				// Tooling builds a model from mappings alone, without the classes.
+			}
+		}
+		if ( mappedSuperclassMap != null ) {
+			for ( var mappedSuperclass : mappedSuperclassMap.values() ) {
+				addIfNotNull( classes, mappedSuperclass.getMappedClass() );
+			}
+		}
+		for ( var composite : composites ) {
+			try {
+				addIfNotNull( classes, composite.getComponentClass() );
+			}
+			catch (MappingException e) {
+				// as for an entity class which cannot be loaded, though validation
+				// of the attributes normally refuses such an embeddable before this
+			}
+		}
+		return classes;
+	}
+
+	private static void addIfNotNull(Set<Class<?>> classes, Class<?> clazz) {
+		if ( clazz != null ) {
+			classes.add( clazz );
 		}
 	}
 

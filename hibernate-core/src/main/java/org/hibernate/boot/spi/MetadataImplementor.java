@@ -62,6 +62,17 @@ public interface MetadataImplementor extends Metadata {
 	@Incubating(since = "6.2")
 	void orderColumns(boolean forceOrdering);
 
+	/**
+	 * Validates the boot model.
+	 *
+	 * @throws MappingException if a mapping is invalid
+	 * @throws org.hibernate.bytecode.enhance.VersionMismatchException if a
+	 * class of the model was bytecode enhanced by a version of Hibernate
+	 * other than the one in use
+	 * @throws org.hibernate.bytecode.enhance.InconsistentEnhancementException if
+	 * classes of the model which are used together were bytecode enhanced with
+	 * options which do not work together
+	 */
 	void validate() throws MappingException;
 
 	Set<MappedSuperclass> getMappedSuperclassMappingsCopy();

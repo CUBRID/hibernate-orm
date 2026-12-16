@@ -1,8 +1,10 @@
 package org.hibernate.dialect.encryption.spi;
 
+import java.nio.charset.Charset;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.function.Supplier;
 
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
@@ -24,6 +26,103 @@ import static org.hibernate.type.SqlTypes.LONG32VARBINARY;
 @Incubating(since = "8.1")
 @SPI({ SPI.Role.USE, SPI.Role.IMPLEMENT, SPI.Role.SUPPLY })
 public interface EncryptionSupport {
+
+	/** JVM operations compatible with this database's ciphertext and string encoding. */
+	interface CiphertextFormat {
+		Charset charset();
+		byte[] encrypt(byte[] value, byte[] key, byte[] macKey, int version);
+		byte[] decrypt(byte[] stored, byte[] key, byte[] macKey, int version);
+	}
+
+	/** The format to use for JVM encryption, or null if only database encryption is supported. */
+	default @Nullable CiphertextFormat getCiphertextFormat() {
+		return null;
+	}
+
+	/**
+	 * SQL expressions operating on the original plaintext bytes during key rotation.
+	 * Invoke these methods in SQL order since they also register JDBC parameters.
+	 */
+	interface KeyRotationExpressions {
+		String table();
+		String qualifier();
+		String decrypt();
+		String index(Supplier<String> plaintext);
+
+		/** Use the bulk encryption pattern if a row identifier is supplied. */
+		String encrypt(Supplier<String> plaintext, @Nullable String row);
+
+		default String encrypt(Supplier<String> plaintext) {
+			return encrypt( plaintext, null );
+		}
+	}
+
+	/** Assign the new ciphertext and optional blind index for a single column. */
+	default String keyRotationAssignments(
+			String column,
+			@Nullable String indexColumn,
+			KeyRotationExpressions expressions
+	) {
+		if ( indexColumn == null ) {
+			return column + "=" + expressions.encrypt( expressions::decrypt );
+		}
+		// MySQL evaluates assignments from left to right. Compute the new
+		// index before overwriting the ciphertext from which it is derived.
+		return indexColumn + "=" + expressions.index( expressions::decrypt )
+				+ "," + column + "=" + expressions.encrypt( expressions::decrypt );
+	}
+
+	/** The SQL fragments of a bounded update, in primary key order. */
+	record KeyRotationBatch(
+			String table,
+			String qualifier,
+			List<String> keys,
+			String assignments,
+			String restriction,
+			String seek,
+			int size
+	) {
+		public String update() {
+			return "update " + table + " set " + assignments;
+		}
+
+		public String where() {
+			return " where " + restriction;
+		}
+
+		public String columns() {
+			return String.join( ",", keys );
+		}
+
+		public String orderBy() {
+			return " order by " + columns();
+		}
+	}
+
+	/**
+	 * A batch update and the number of occurrences of the restriction,
+	 * so the tenant parameter may be bound for each occurrence.
+	 */
+	record KeyRotationUpdate(String sql, int restrictionCount) {}
+
+	/**
+	 * Select a batch inside the update. Recheck the version and tenant on
+	 * the target row since a writer might have replaced a selected value.
+	 */
+	default KeyRotationUpdate keyRotationUpdate(KeyRotationBatch batch) {
+		final var columns = batch.columns();
+		final var key = batch.keys().size() == 1 ? columns : "(" + columns + ")";
+		return new KeyRotationUpdate(
+				batch.update() + batch.where() + " and " + key + " in (select " + columns + " from " + batch.table()
+						+ batch.where() + batch.seek() + batch.orderBy() + " fetch first " + batch.size() + " rows only)",
+				2
+		);
+	}
+
+	/** Options for keeping the local temporary table of batch starting keys across commits. */
+	default String keyRotationBookmarkTableOptions() {
+		return "";
+	}
 
 	/**
 	 * SQL to test for the coordination table, given its rendered name.

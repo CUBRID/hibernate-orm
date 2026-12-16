@@ -14,6 +14,7 @@ import org.hibernate.integrator.spi.Integrator;
 import org.hibernate.sql.ast.internal.encryption.EncryptionKeys;
 import org.hibernate.sql.ast.internal.encryption.EncryptionTransformer;
 
+import static org.hibernate.engine.jdbc.JdbcLogging.JDBC_LOGGER;
 import static org.hibernate.engine.jdbc.env.JdbcMetadataOnBoot.DISALLOW;
 import static org.hibernate.engine.jdbc.env.internal.JdbcEnvironmentInitiator.jdbcMetadataAccess;
 
@@ -37,11 +38,13 @@ public final class EncryptionIntegrator implements Integrator {
 					EncryptionKeys.class,
 					() -> EncryptionKeys.create( metadata, factory, encryption.transformers )
 			);
-			checkConnection( factory );
+			if ( encryption.transformers.stream().anyMatch( transformer -> transformer.jvm() == null ) ) {
+				checkConnection( factory );
+			}
 		}
 	}
 
-	// Ignore JDBC failures, but propagate a mapping error raised by the dialect.
+	// Report JDBC failures, but propagate a mapping error raised by the dialect.
 	private static void checkConnection(SessionFactoryImplementor factory) {
 		final var jdbcServices = factory.getJdbcServices();
 		final var check = jdbcServices.getDialect().getEncryptionSupport().getConnectionCheck();
@@ -54,12 +57,14 @@ public final class EncryptionIntegrator implements Integrator {
 			connection = access.obtainConnection();
 		}
 		catch (SQLException | HibernateException e) {
+			JDBC_LOGGER.couldNotCheckEncryptionSettings( e );
 			return;
 		}
 		try {
 			check.execute( connection );
 		}
-		catch (SQLException ignored) {
+		catch (SQLException e) {
+			JDBC_LOGGER.couldNotCheckEncryptionSettings( e );
 		}
 		finally {
 			try {

@@ -115,10 +115,6 @@ public class TableBasedSoftDeleteHandler
 
 		final var rootEntityDescriptor = targetEntityDescriptor.getRootEntityDescriptor();
 
-		// determine if we need to use a sub-query for matching ids -
-		//		1. if the target is not the root we will
-		//		2. if the supplied predicate (if any) refers to columns from a table
-		//			other than the identifier table we will
 		final var executionContext = omittingLockingAndPaging( context );
 
 		final var deletingTableGroup = converter.getMutatingTableGroup();
@@ -147,13 +143,7 @@ public class TableBasedSoftDeleteHandler
 		);
 
 		converter.pruneTableGroupJoins();
-		final var walker =
-				new ColumnReferenceCheckingSqlAstWalker(
-						rootTableReference.getIdentificationVariable() );
 		final var predicate = predicateCollector.getPredicate();
-		if ( predicate != null ) {
-			predicate.accept( walker );
-		}
 
 		this.domainParameterXref = domainParameterXref;
 		this.jdbcParamsXref = SqmUtil.generateJdbcParamsXref( domainParameterXref, converter );
@@ -172,10 +162,15 @@ public class TableBasedSoftDeleteHandler
 				context.getSession()
 		);
 
+		// A join can restrict the matching rows even if the predicate only refers to the root.
 		final boolean needsSubQuery =
-				!walker.isAllColumnReferencesFromIdentificationVariable()
+				deletingTableGroup.hasRealJoins()
 						|| targetEntityDescriptor != rootEntityDescriptor
-						|| targetEntityDescriptor.getEntityPersister() instanceof UnionSubclassEntityPersister;
+						|| targetEntityDescriptor.getEntityPersister() instanceof UnionSubclassEntityPersister
+						|| !ColumnReferenceCheckingSqlAstWalker.canUseDirectRestriction(
+								rootTableReference,
+								predicate
+						);
 		if ( needsSubQuery ) {
 			if ( getSessionFactory().getJdbcServices().getDialect().getSubquerySupport()
 					.supports( MUTATION_TARGET_REFERENCE ) ) {
@@ -406,6 +401,9 @@ public class TableBasedSoftDeleteHandler
 						jdbcParameterBindings,
 						executionContext
 				);
+				if ( rows == 0 ) {
+					return 0;
+				}
 				for ( var softDelete : softDeletes ) {
 					jdbcMutationExecutor.execute(
 							softDelete,

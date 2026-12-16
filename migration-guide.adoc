@@ -144,6 +144,51 @@ Preserving both levels of pagination sometimes requires a derived table.
 When the parenthesized query references an outer query, databases which do not allow that reference from a derived table, including H2 and MariaDB, reject the SQL.
 Such queries previously ran with the inner clauses overwritten and must be rewritten for these databases.
 
+[[enhancement-version-check]]
+=== Classes enhanced by another version of Hibernate are rejected
+
+Bytecode-enhanced classes must be enhanced again with every version of Hibernate.
+This has always been the rule, but until now Hibernate did not verify it.
+
+While building a `SessionFactory`, Hibernate now checks that every enhanced entity, mapped superclass, and embeddable was enhanced by the version of Hibernate in use.
+If any was not, bootstrap fails with a `VersionMismatchException` which names each such class and the version which enhanced it.
+The versions must be exactly the same; a difference in the micro version is also rejected.
+
+This affects:
+
+* a build in which the version of the Hibernate enhancement plugin differs from the version of Hibernate used at runtime, including where the runtime version is supplied or overridden by a platform;
+* a build which reuses enhanced classes compiled before Hibernate was upgraded;
+* a library which ships enhanced classes, which now works only with the exact version of Hibernate used to enhance it.
+
+To fix the problem, enhance the classes again using the version of Hibernate in use at runtime.
+A library should ship its classes without enhancement and leave enhancement to the application.
+
+Classes which are not enhanced, and classes enhanced as they are loaded, are not affected.
+
+A class rewritten by client enhancement is not part of the mapping model and is not checked while the `SessionFactory` is built.
+It checks itself instead: from this version on, such a class verifies, when it is initialized, that it was enhanced by the version of Hibernate in use.
+On a mismatch the class fails to initialize, with an `ExceptionInInitializerError` caused by a `VersionMismatchException`.
+Client classes enhanced by earlier versions of Hibernate carry no such check and are not detected.
+
+[[enhancement-consistency-check]]
+=== Models enhanced inconsistently are rejected
+
+While building a `SessionFactory`, Hibernate now also checks that the entities of an inheritance hierarchy were enhanced with dirty tracking consistently.
+Bootstrap fails with an `InconsistentEnhancementException`, which lists every problem found, if:
+
+* some entities of an inheritance hierarchy were enhanced with dirty tracking and others were not;
+* an entity enhanced with dirty tracking extends a mapped superclass which declares persistent attributes and was not enhanced.
+
+Such models previously started, and then silently failed to write some changes to the database.
+An application affected was already losing updates.
+
+This arises when only some classes of a model are enhanced, or when modules of an application are enhanced with different options.
+To fix the problem, enhance all classes of the model with the same options.
+
+A model in which no class is enhanced is not affected, nor is one in which no class is enhanced with dirty tracking.
+Embeddables are not checked: an entity enhanced with dirty tracking may hold an embedded value whose class was not.
+Hibernate finds changes to such a value by comparing it with the loaded state.
+
 [[declined-collection-fetch-rewrites]]
 === Collection fetches which cannot be rewritten
 
@@ -232,6 +277,14 @@ Hibernate now rejects entity-valued and other single-valued arguments with a sem
 In particular, an alias declared by `join parent.children child` refers to an individual child,
 so `size(child)` is invalid. Use `size(parent.children)` for the collection's cardinality,
 or `count(child)` to count the joined rows after applying the query's restrictions.
+
+[[entity-keyed-map-outer-joins]]
+=== Inner joins to derived map-key associations
+
+For maps whose keys are derived from entity associations using `@MapKey`, explicit inner joins to
+the key association now exclude rows with a null association, including rows null-extended by preceding outer joins.
+Previously, reuse of the map-key SQL join could incorrectly preserve these rows.
+Use a left join to the key association when these rows should be preserved.
 
 [[collection-audit-tables]]
 === Audit tables for element collections and join tables
@@ -439,6 +492,14 @@ or map key column, since it is then used to update that column.
 The order column of a `@OneToMany` list with no join table is written by an SQL `update` statement, so a column declared
 `@OrderColumn(updatable = false)` was never written. Such a mapping is now rejected with an `UnsupportedMappingException`
 when the session factory is built, unless the associated entity writes the column itself.
+
+[[query-during-flush]]
+=== Queries executed while the session is flushing
+
+Executing a query while the session is being flushed, for example, from a property getter or setter which the flush calls, from
+an entity lifecycle callback, or from an `Interceptor` method called during the flush, has never been supported. Such a query
+could corrupt the state of the flush in progress, and the flush could then fail with a `NullPointerException`. It now fails with
+a `HibernateException` which reports the unsafe use of the session. This applies whatever the flush mode of the session.
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // XSD changes
