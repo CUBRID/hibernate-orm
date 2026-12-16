@@ -377,7 +377,7 @@ ext {
                         'jdbc.datasource' : 'Altibase.jdbc.driver.AltibaseDriver'
                 ],
                 cubrid : [
-                        'db.dialect' : 'org.hibernate.community.dialect.CUBRIDDialect',
+                        'db.dialect' : 'org.cubrid.hibernate.dialect.CUBRIDDialect',
                         'jdbc.driver': 'cubrid.jdbc.driver.CUBRIDDriver',
                         'jdbc.user'  : 'hibernate_orm_test',
                         'jdbc.pass'  : 'hibernate_orm_test',

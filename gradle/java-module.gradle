@@ -136,6 +136,8 @@ dependencies {
 	}
 	else if ( db.startsWith( 'cubrid' ) ) {
 		testRuntimeOnly dbLibs.cubrid
+		// The dialect under test, built beforehand with: ./gradlew -p cubrid-dialect jar
+		testRuntimeOnly rootProject.fileTree(dir: 'cubrid-dialect/build/libs', include: '*.jar')
 	}
 	else if ( db.startsWith( 'informix' ) ) {
 		testRuntimeOnly dbLibs.informix

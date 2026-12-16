@@ -6,6 +6,9 @@ run-name: "CUBRID CI (Hibernate 6.6): ${{ github.ref_name }}"
 # The 6.6 tests know nothing of CUBRID's limits, so many of them fail. A run says something
 # only when compared with another one, so every push is compared with the last push to
 # 6.6-cubrid-ci, which runs the dialect as 6.6 ships it.
+#
+# This branch runs the same tests with the separate dialect jar of cubrid-dialect, and then
+# uses that jar in sample applications the way a user would.
 
 on:
   push:
@@ -65,6 +68,11 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+      - name: Build the dialect jar
+        run: ./gradlew -I "$PWD/gradle/init.gradle" -p cubrid-dialect jar
+        env:
+          MIRROR_MAVEN_CENTRAL_URL: "https://maven-central.storage-download.googleapis.com/maven2/"
+          MIRROR_MAVEN_CENTRAL_FALLBACK: "true"
       - name: Run tests
         run: |
           read -ra gradle_args <<< "$GRADLE_ARGS"
@@ -127,6 +135,39 @@ jobs:
           name: cubrid-results-${{ matrix.cubrid-version }}
           path: cubrid-results-${{ matrix.cubrid-version }}.json
           retention-days: 30
+
+  samples:
+    name: Sample applications on CUBRID ${{ matrix.cubrid-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cubrid-version: "10.2", image: "docker.io/cubrid/cubrid:10.2" }
+          - { cubrid-version: "11.0", image: "docker.io/cubrid/cubrid:11.0" }
+          - { cubrid-version: "11.2", image: "docker.io/cubrid/cubrid:11.2" }
+          - { cubrid-version: "11.3", image: "docker.io/cubrid/cubrid:11.3" }
+          - { cubrid-version: "11.4", image: "docker.io/cubrid/cubrid:11.4" }
+          - { cubrid-version: "Nightly", image: "ghcr.io/srltas/cubrid-nightly:latest" }
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Start CUBRID ${{ matrix.cubrid-version }}
+        run: DB_IMAGE_CUBRID=${{ matrix.image }} ./docker_db.sh cubrid
+      - name: Set up Java 17
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Build the dialect jar
+        run: ./gradlew -I "$PWD/gradle/init.gradle" -p cubrid-dialect build publishToMavenLocal
+        env:
+          MIRROR_MAVEN_CENTRAL_URL: "https://maven-central.storage-download.googleapis.com/maven2/"
+          MIRROR_MAVEN_CENTRAL_FALLBACK: "true"
+      - name: Run the sample applications
+        run: cubrid-dialect/samples/run.sh
 
   report:
     name: Report
