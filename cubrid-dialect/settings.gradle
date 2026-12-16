@@ -1,0 +1,9 @@
+// A build of its own, so that the dialect compiles against the released Hibernate ORM 6.6.12
+// and not against the sources around it. Run it with the wrapper of the root: ./gradlew -p cubrid-dialect
+dependencyResolutionManagement {
+	repositories {
+		mavenCentral()
+	}
+}
+
+rootProject.name = 'cubrid-hibernate-dialect-66'

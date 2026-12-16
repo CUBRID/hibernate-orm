@@ -1,0 +1,56 @@
+package org.cubrid.hibernate.dialect;
+
+import java.util.List;
+
+import org.hibernate.dialect.Dialect;
+import org.hibernate.dialect.function.ExtractFunction;
+import org.hibernate.metamodel.mapping.JdbcMappingContainer;
+import org.hibernate.query.ReturnableType;
+import org.hibernate.query.sqm.TemporalUnit;
+import org.hibernate.query.sqm.produce.function.internal.PatternRenderer;
+import org.hibernate.sql.ast.SqlAstTranslator;
+import org.hibernate.sql.ast.spi.SqlAppender;
+import org.hibernate.sql.ast.tree.SqlAstNode;
+import org.hibernate.sql.ast.tree.expression.Expression;
+import org.hibernate.sql.ast.tree.expression.ExtractUnit;
+import org.hibernate.type.spi.TypeConfiguration;
+
+import jakarta.persistence.TemporalType;
+
+import static org.hibernate.type.spi.TypeConfiguration.getSqlTemporalType;
+
+/**
+ * CUBRID-specific {@code extract()}: CUBRID rejects {@code extract(millisecond from <time>)}, so for a
+ * {@code TIME} operand {@code extract(second from ...)} returns only whole seconds; otherwise it falls
+ * back to {@link Dialect#extractPattern(TemporalUnit)}.
+ */
+class CUBRIDExtractFunction extends ExtractFunction {
+
+	// ExtractFunction.dialect is package-private and not visible from this package, so keep our own
+	private final Dialect dialect;
+
+	CUBRIDExtractFunction(Dialect dialect, TypeConfiguration typeConfiguration) {
+		super( dialect, typeConfiguration );
+		this.dialect = dialect;
+	}
+
+	@Override
+	public void render(
+			SqlAppender sqlAppender,
+			List<? extends SqlAstNode> sqlAstArguments,
+			ReturnableType<?> returnType,
+			SqlAstTranslator<?> walker) {
+		new PatternRenderer( extractPattern( sqlAstArguments ) ).render( sqlAppender, sqlAstArguments, walker );
+	}
+
+	private String extractPattern(List<? extends SqlAstNode> sqlAstArguments) {
+		final TemporalUnit unit = ( (ExtractUnit) sqlAstArguments.get( 0 ) ).getUnit();
+		if ( unit == TemporalUnit.SECOND ) {
+			final JdbcMappingContainer type = ( (Expression) sqlAstArguments.get( 1 ) ).getExpressionType();
+			if ( type != null && getSqlTemporalType( type ) == TemporalType.TIME ) {
+				return "second(?2)";
+			}
+		}
+		return dialect.extractPattern( unit );
+	}
+}

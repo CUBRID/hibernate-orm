@@ -1,0 +1,50 @@
+plugins {
+	id 'java'
+	id 'maven-publish'
+}
+
+group = 'org.cubrid'
+version = '0.1.0-SNAPSHOT'
+
+dependencies {
+	// The oldest version the jar supports, the one of eGovFrame 5.0. The pom does not mention it:
+	// the application already has its own Hibernate ORM.
+	compileOnly 'org.hibernate.orm:hibernate-core:6.6.12.Final'
+
+	testImplementation "org.hibernate.orm:hibernate-core:${findProperty( 'hibernateVersion' ) ?: '6.6.12.Final'}"
+	testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'
+}
+
+tasks.withType( JavaCompile ).configureEach {
+	options.encoding = 'UTF-8'
+	options.release = 17
+}
+
+jar {
+	manifest {
+		// Java would otherwise derive the module name from the file name, and fail on its last part, 66
+		attributes 'Automatic-Module-Name': 'org.cubrid.hibernate.dialect'
+	}
+}
+
+test {
+	useJUnitPlatform()
+}
+
+publishing {
+	publications {
+		maven( MavenPublication ) {
+			from components.java
+			pom {
+				name = 'CUBRID dialect for Hibernate ORM 6.6'
+				licenses {
+					license {
+						name = 'Apache-2.0'
+						url = 'https://www.apache.org/licenses/LICENSE-2.0.txt'
+					}
+				}
+			}
+		}
+	}
+}
