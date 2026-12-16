@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+		xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+		xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+	<modelVersion>4.0.0</modelVersion>
+
+	<parent>
+		<groupId>org.springframework.boot</groupId>
+		<artifactId>spring-boot-starter-parent</artifactId>
+		<version>3.5.6</version>
+		<relativePath/>
+	</parent>
+
+	<groupId>org.cubrid.sample</groupId>
+	<artifactId>spring-boot-sample</artifactId>
+	<version>0.1.0-SNAPSHOT</version>
+
+	<dependencies>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-data-jpa</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.cubrid</groupId>
+			<artifactId>cubrid-jdbc</artifactId>
+			<version>11.3.2.0053</version>
+			<scope>runtime</scope>
+		</dependency>
+		<!-- All that CUBRID adds to a Spring Boot application besides its driver -->
+		<dependency>
+			<groupId>org.cubrid</groupId>
+			<artifactId>cubrid-hibernate-dialect-66</artifactId>
+			<version>0.1.0-SNAPSHOT</version>
+			<scope>runtime</scope>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+	</dependencies>
+
+	<build>
+		<plugins>
+			<plugin>
+				<groupId>org.springframework.boot</groupId>
+				<artifactId>spring-boot-maven-plugin</artifactId>
+			</plugin>
+		</plugins>
+	</build>
+
+	<profiles>
+		<!-- An application that already has the dialects shipped by Hibernate ORM -->
+		<profile>
+			<id>community-dialects</id>
+			<dependencies>
+				<dependency>
+					<groupId>org.hibernate.orm</groupId>
+					<artifactId>hibernate-community-dialects</artifactId>
+					<scope>runtime</scope>
+				</dependency>
+			</dependencies>
+		</profile>
+	</profiles>
+</project>

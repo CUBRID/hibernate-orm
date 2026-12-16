@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+		xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+		xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+	<modelVersion>4.0.0</modelVersion>
+
+	<groupId>org.cubrid.sample</groupId>
+	<artifactId>egovframe5-sample</artifactId>
+	<version>0.1.0-SNAPSHOT</version>
+
+	<!-- The libraries behind the JPA module of eGovFrame 5.0.2, in the versions it uses. The module itself
+		is left out, since it adds only base classes and is not on Maven Central. -->
+	<properties>
+		<maven.compiler.release>17</maven.compiler.release>
+		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+		<spring.framework.version>6.2.11</spring.framework.version>
+		<spring.data.jpa.version>3.5.3</spring.data.jpa.version>
+		<hibernate.version>6.6.12.Final</hibernate.version>
+		<commons.dbcp2.version>2.13.0</commons.dbcp2.version>
+		<junit.jupiter.version>5.12.1</junit.jupiter.version>
+	</properties>
+
+	<dependencyManagement>
+		<dependencies>
+			<dependency>
+				<groupId>org.springframework</groupId>
+				<artifactId>spring-framework-bom</artifactId>
+				<version>${spring.framework.version}</version>
+				<type>pom</type>
+				<scope>import</scope>
+			</dependency>
+		</dependencies>
+	</dependencyManagement>
+
+	<dependencies>
+		<dependency>
+			<groupId>org.springframework.data</groupId>
+			<artifactId>spring-data-jpa</artifactId>
+			<version>${spring.data.jpa.version}</version>
+		</dependency>
+		<dependency>
+			<groupId>org.hibernate.orm</groupId>
+			<artifactId>hibernate-core</artifactId>
+			<version>${hibernate.version}</version>
+		</dependency>
+		<dependency>
+			<groupId>org.apache.commons</groupId>
+			<artifactId>commons-dbcp2</artifactId>
+			<version>${commons.dbcp2.version}</version>
+		</dependency>
+		<dependency>
+			<groupId>org.cubrid</groupId>
+			<artifactId>cubrid-jdbc</artifactId>
+			<version>11.3.2.0053</version>
+			<scope>runtime</scope>
+		</dependency>
+		<!-- All that CUBRID adds to an eGovFrame application besides its driver -->
+		<dependency>
+			<groupId>org.cubrid</groupId>
+			<artifactId>cubrid-hibernate-dialect-66</artifactId>
+			<version>0.1.0-SNAPSHOT</version>
+			<scope>runtime</scope>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework</groupId>
+			<artifactId>spring-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+		<dependency>
+			<groupId>org.junit.jupiter</groupId>
+			<artifactId>junit-jupiter</artifactId>
+			<version>${junit.jupiter.version}</version>
+			<scope>test</scope>
+		</dependency>
+	</dependencies>
+
+	<build>
+		<pluginManagement>
+			<plugins>
+				<!-- The default version of Maven 3 does not run JUnit 5 -->
+				<plugin>
+					<groupId>org.apache.maven.plugins</groupId>
+					<artifactId>maven-surefire-plugin</artifactId>
+					<version>3.5.4</version>
+				</plugin>
+			</plugins>
+		</pluginManagement>
+	</build>
+</project>
