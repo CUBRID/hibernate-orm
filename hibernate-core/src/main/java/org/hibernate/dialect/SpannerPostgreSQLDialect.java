@@ -1,9 +1,12 @@
 package org.hibernate.dialect;
 
+import org.hibernate.type.descriptor.jdbc.JdbcType;
+import org.hibernate.type.descriptor.java.JavaType;
+import org.hibernate.dialect.type.spi.TemporalPreservation;
 import java.time.LocalDate;
 
 import org.hibernate.dialect.sql.ast.spi.OptionalTableUpdateOperationRequest;
-import org.hibernate.dialect.encryption.spi.EncryptionSupport;
+import org.hibernate.dialect.encryption.spi.KeyRotationSupport;
 import org.hibernate.dialect.temporaltype.spi.TemporalOperationSupport;
 
 import org.hibernate.dialect.temporaltype.spi.CurrentTemporalSupport;
@@ -467,8 +470,8 @@ public class SpannerPostgreSQLDialect extends PostgreSQLDialect implements Curre
 	}
 
 	@Override
-	public EncryptionSupport getEncryptionSupport() {
-		// Spanner's PostgreSQL interface does not provide pgcrypto.
+	public KeyRotationSupport getKeyRotationSupport() {
+		// Spanner does not implement PostgreSQL's rotation and locking queries.
 		return null;
 	}
 
@@ -1038,5 +1041,12 @@ public class SpannerPostgreSQLDialect extends PostgreSQLDialect implements Curre
 
 	public boolean useIntegerForPrimaryKey() {
 		return useIntegerForPrimaryKey;
+	}
+
+	/// Nothing has been assessed for Spanner, which is a different
+	/// database with a different JDBC driver than PostgreSQL.
+	@Override
+	public TemporalPreservation getTemporalPreservation(JavaType<?> javaType, JdbcType jdbcType) {
+		return TemporalPreservation.unknown();
 	}
 }

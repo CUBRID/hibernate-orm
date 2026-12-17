@@ -20,7 +20,9 @@ import jakarta.persistence.criteria.CriteriaStatement;
 import jakarta.persistence.metamodel.Metamodel;
 import jakarta.persistence.sql.EntityMapping;
 import jakarta.persistence.sql.ResultSetMapping;
+import org.hibernate.exception.AfterTransactionCompletionException;
 import org.hibernate.Batch;
+import org.hibernate.exception.BeforeTransactionCompletionException;
 import org.hibernate.CacheMode;
 import org.hibernate.EntityNameResolver;
 import org.hibernate.StatementObserver;
@@ -288,14 +290,14 @@ abstract class AbstractSharedSessionContract extends AbstractExtensible
 		this.factory = factory;
 
 		factoryOptions = factory.getSessionFactoryOptions();
+		tenantIdentifier = getTenantId( factoryOptions, options );
+		rootTenant = validateTenantAndCheckIfRoot();
+
 		jdbcServices = factory.getJdbcServices();
 		cacheTransactionSynchronization =
 				factory.getCache().getRegionFactory()
 						.createTransactionContext( this );
 
-		tenantIdentifier = getTenantId( factoryOptions, options );
-		final var tenantResolver = factory.getCurrentTenantIdentifierResolver();
-		rootTenant = tenantResolver != null && tenantResolver.isRoot( tenantIdentifier );
 		readOnly = options.isReadOnly();
 		jdbcBatchSize = options.getJdbcBatchSize();
 		cacheMode = options.getInitialCacheMode();
@@ -861,6 +863,15 @@ abstract class AbstractSharedSessionContract extends AbstractExtensible
 		return tenantIdentifier;
 	}
 
+	private boolean validateTenantAndCheckIfRoot() {
+		final var resolver = factory.getCurrentTenantIdentifierResolver();
+		if ( resolver == null ) {
+			return false;
+		}
+		resolver.validateTenantIdentifier( tenantIdentifier );
+		return resolver.isRoot( tenantIdentifier );
+	}
+
 	boolean isReadOnly() {
 		return readOnly;
 	}
@@ -900,13 +911,11 @@ abstract class AbstractSharedSessionContract extends AbstractExtensible
 
 	void beforeTransactionCompletionEvents() {
 		SESSION_LOGGER.beforeTransactionCompletion();
-		try {
-			final var transaction = accessTransaction();
-			runInterceptorCallback( () -> interceptor.beforeTransactionCompletion( transaction ) );
-		}
-		catch (Throwable t) {
-			SESSION_LOGGER.exceptionInBeforeTransactionCompletionInterceptor( t );
-		}
+		final var transaction = accessTransaction();
+		runTransactionCompletionInterceptor(
+				() -> interceptor.beforeTransactionCompletion( transaction ),
+				BeforeTransactionCompletionException::new
+		);
 	}
 
 	void afterTransactionCompletionEvents(boolean successful) {
@@ -918,12 +927,21 @@ abstract class AbstractSharedSessionContract extends AbstractExtensible
 			statistics.endTransaction(successful);
 		}
 
+		final var transaction = accessTransaction();
+		runTransactionCompletionInterceptor(
+				() -> interceptor.afterTransactionCompletion( transaction ),
+				failure -> new AfterTransactionCompletionException( successful, failure )
+		);
+	}
+
+	private void runTransactionCompletionInterceptor(
+			Runnable callback,
+			Function<RuntimeException, ? extends RuntimeException> wrap) {
 		try {
-			final var transaction = accessTransaction();
-			runInterceptorCallback( () -> interceptor.afterTransactionCompletion( transaction ) );
+			runInterceptorCallback( callback );
 		}
-		catch (Throwable t) {
-			SESSION_LOGGER.exceptionInAfterTransactionCompletionInterceptor( t );
+		catch (RuntimeException e) {
+			throw wrap.apply( e );
 		}
 	}
 
@@ -2717,6 +2735,9 @@ abstract class AbstractSharedSessionContract extends AbstractExtensible
 
 		factory = SessionFactoryImpl.deserialize( ois );
 		factoryOptions = factory.getSessionFactoryOptions();
+		if ( rootTenant != validateTenantAndCheckIfRoot() ) {
+			throw new SecurityException( "Root tenant status changed since the session was serialized" );
+		}
 		jdbcServices = factory.getJdbcServices();
 
 		//TODO: this isn't quite right, see createSessionEventsManager()

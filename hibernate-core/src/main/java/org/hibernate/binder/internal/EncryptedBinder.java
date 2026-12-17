@@ -3,13 +3,14 @@ package org.hibernate.binder.internal;
 import java.util.List;
 
 import org.hibernate.AnnotationException;
+import org.hibernate.Length;
 import org.hibernate.annotations.Encrypted;
 import org.hibernate.binder.AttributeBinder;
 import org.hibernate.boot.internal.EncryptionIntegrator;
 import org.hibernate.boot.model.naming.Identifier;
 import org.hibernate.boot.model.naming.ImplicitIndexNameSource;
-import org.hibernate.boot.model.relational.ExportableProducer;
 import org.hibernate.boot.spi.MetadataBuildingContext;
+import org.hibernate.encryption.internal.Ciphertext;
 import org.hibernate.engine.jdbc.Size;
 import org.hibernate.mapping.BasicValue;
 import org.hibernate.mapping.Column;
@@ -17,8 +18,9 @@ import org.hibernate.mapping.PersistentClass;
 import org.hibernate.mapping.Property;
 import org.hibernate.mapping.Table;
 import org.hibernate.sql.ast.internal.encryption.EncryptionTransformer;
-import org.hibernate.sql.ast.internal.encryption.JvmEncryption;
+import org.hibernate.type.StandardBasicTypes;
 
+import static org.hibernate.boot.model.process.internal.InferredBasicValueResolver.resolveSqlTypeIndicators;
 import static org.hibernate.type.SqlTypes.VARBINARY;
 
 public class EncryptedBinder implements AttributeBinder<Encrypted> {
@@ -64,22 +66,25 @@ public class EncryptedBinder implements AttributeBinder<Encrypted> {
 		if ( javaType != String.class && javaType != byte[].class ) {
 			throw invalid( role, "requires String or byte[]" );
 		}
-		final var database = context.getMetadataCollector().getDatabase();
-		final var dialect = database.getDialect();
-		final var support = dialect.getEncryptionSupport();
-		if ( support == null ) {
-			throw invalid( role, "is not supported by " + dialect );
+		final var dialect = context.getMetadataCollector().getDatabase().getDialect();
+		if ( !dialect.preservesTrailingZeroBytes() ) {
+			throw invalid( role, "requires binary storage that preserves trailing zero bytes on " + dialect );
 		}
 		final boolean binary = javaType == byte[].class;
-		if ( indexed && support.indexPattern( binary ) == null ) {
-			throw invalid( role, "cannot have an index column on " + dialect );
+		final boolean sized = column.getSqlType() == null;
+		if ( sized ) {
+			final long length = column.getLength() == null ? Length.DEFAULT : column.getLength();
+			// A Unicode code point occupies up to four bytes in UTF-8.
+			column.setLength( Math.min( Length.LONG32, Ciphertext.length( binary ? length : 4 * length ) ) );
 		}
-		// Both execution modes store binary ciphertext.
-		final int columnTypeCode = support.getColumnTypeCode();
-		column.setSqlTypeCode( columnTypeCode );
-		if ( column.getSqlType() == null ) {
-			column.setSqlType( types.getDdlTypeRegistry().getTypeName( columnTypeCode,
-					Size.length( dialect.getTypeSizingProfile().maxVarbinaryLength() ), null ) );
+		// Ciphertext is stored just like any other binary data of its length.
+		final var binaryType = types.getBasicTypeRegistry().resolve( StandardBasicTypes.BINARY );
+		final var storage = resolveSqlTypeIndicators( value, binaryType, binaryType.getJavaTypeDescriptor() );
+		final int typeCode = storage.getJdbcType().getDdlTypeCode();
+		column.setSqlTypeCode( typeCode );
+		if ( sized ) {
+			final var size = Size.length( column.getLength() );
+			column.setSqlType( types.getDdlTypeRegistry().getTypeName( typeCode, size, storage ) );
 		}
 		final var table = value.getTable();
 		final var indexColumn = indexed
@@ -88,14 +93,15 @@ public class EncryptedBinder implements AttributeBinder<Encrypted> {
 		final var encryptionContext = annotation.context().isEmpty()
 				? escape( table.getNameIdentifier().getCanonicalName() ) + '.' + escape( column.getCanonicalName() )
 				: annotation.context();
-		final var transformer = new EncryptionTransformer( entity.getEntityName(), binary, encryptionContext, indexColumn );
-		if ( JvmEncryption.enabled( context.getBootstrapContext().getConfigurationService().getSettings() ) ) {
-			final var jdbcType = transformer.useJvmEncryption( dialect );
-			value.setExplicitJdbcTypeAccess( ignored -> jdbcType );
-		}
-		else if ( support instanceof ExportableProducer producer ) {
-			producer.registerExportables( database );
-		}
+		final var transformer = new EncryptionTransformer(
+				entity.getEntityName(),
+				binary,
+				encryptionContext,
+				indexColumn,
+				storage,
+				dialect
+		);
+		value.setExplicitJdbcTypeAccess( ignored -> transformer.jdbcType() );
 		EncryptionIntegrator.registerTransformer( context.getBootstrapContext(), transformer );
 		column.setValueTransformer( transformer );
 	}

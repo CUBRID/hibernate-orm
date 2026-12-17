@@ -175,14 +175,6 @@ mysql_post_setup() {
       create_cmd+="create database ${databases[i]}; grant all privileges on ${databases[i]}.* to 'hibernate_orm_test'@'%';"
     done
     $CONTAINER_CLI exec mysql bash -c "mysql -u root -phibernate_orm_test -e \"${create_cmd}\"" 2>/dev/null
-    # Only the logging tests enable this role and opt their connection into the general log.
-    $CONTAINER_CLI exec -i mysql bash -c 'mysql -u root -p"$MYSQL_ROOT_PASSWORD"' <<'SQL' || exit 1
-create role hibernate_test_logging;
-grant session_variables_admin on *.* to hibernate_test_logging;
-grant hibernate_test_logging to 'hibernate_orm_test'@'%';
-set global sql_log_off=on;
-set global general_log=on;
-SQL
     echo "MySQL databases were successfully setup"
 }
 
@@ -427,6 +419,32 @@ db2_11_5() {
     db2_post_setup
 }
 
+# Db2's current instant must also be verified with a non-UTC instance.
+# Login shells do not inherit the container's TZ, so configure both the system
+# timezone and the instance environment before restarting the instance.
+db2_non_utc() {
+    compose_down "db2" || return 1
+    db2_osx_setup || return 1
+    compose_up "latest/db2-non-utc/docker-compose.yaml" || return 1
+    $PRIVILEGED_CLI $CONTAINER_CLI exec -t db2 bash -ec "test -f /usr/share/zoneinfo/Asia/Kathmandu; ln -sf /usr/share/zoneinfo/Asia/Kathmandu /etc/localtime; echo 'export TZ=Asia/Kathmandu' >> /database/config/orm_test/.profile; echo 'export TZ=Asia/Kathmandu' >> /database/config/orm_test/sqllib/userprofile" || return 1
+    $CONTAINER_CLI exec -t db2 su --login --shell /bin/bash --command "set -e; . /database/config/orm_test/sqllib/db2profile; export TZ=Asia/Kathmandu; /database/config/orm_test/sqllib/adm/db2set DB2ENVLIST=TZ; /database/config/orm_test/sqllib/adm/db2stop force; /database/config/orm_test/sqllib/adm/db2start" orm_test || return 1
+    local database_offset
+    database_offset=$($CONTAINER_CLI exec db2 su --login --shell /bin/bash --command "set -e; . /database/config/orm_test/sqllib/db2profile; db2 connect to orm_test >/dev/null; db2 -x 'values int(current timezone)'" orm_test) || return 1
+    database_offset=$(printf '%s' "$database_offset" | tr -d '[:space:]')
+    if [[ ! "$database_offset" =~ ^[+-]?[0-9]+$ ]] || ! awk -v offset="$database_offset" 'BEGIN { exit !(offset + 0 != 0) }'; then
+        echo "ERROR: non-UTC Db2 required, reported offset: $database_offset" >&2
+        return 1
+    fi
+    echo "Db2 current timezone: $database_offset"
+    $CONTAINER_CLI exec -t db2 su --login --shell /bin/bash --command "set -e; . /database/config/orm_test/sqllib/db2profile; db2 connect to orm_test; db2 'create user temporary tablespace usr_tbsp managed by automatic storage'" orm_test || return 1
+    db2_create_rls_tenant_user hibernate_rls_tenant_one || return 1
+    db2_create_rls_tenant_user hibernate_rls_tenant_two || return 1
+    local tenant
+    for tenant in $(seq 1 "$DB_COUNT"); do
+        $CONTAINER_CLI exec -t db2 su --login --shell /bin/bash --command "set -e; . /database/config/orm_test/sqllib/db2profile; db2 connect to orm_test; db2 'create tenant ORM_${tenant}'" orm_test || return 1
+    done
+}
+
 db2_12_1() {
     compose_down "db2"
     db2_osx_setup
@@ -656,25 +674,6 @@ EOSQL
 
 ###############################################################################
 
-# The regular test sessions must also exercise the case where the views are inaccessible.
-oracle_logging_role() {
-    local grants=
-    for n in $(seq 1 "$DB_COUNT"); do
-        grants+="
-grant hibernate_test_logging to hibernate_orm_test_${n};
-alter user hibernate_orm_test_${n} default role all except hibernate_test_logging;"
-    done
-    $CONTAINER_CLI exec -i oracle sqlplus -s / as sysdba <<SQL
-whenever sqlerror exit failure
-alter session set container=$1;
-create role hibernate_test_logging;
-grant alter session to hibernate_test_logging;
-grant select on sys.v_\$session to hibernate_test_logging;
-grant select on sys.v_\$parameter to hibernate_test_logging;
-${grants}
-SQL
-}
-
 oracle_setup() {
     sleep 2;
     users=()
@@ -687,7 +686,6 @@ oracle_setup() {
       create_cmd+="
 create user ${users[i]} identified by hibernate_orm_test quota unlimited on users;
 grant create session to ${users[i]};
-grant execute on sys.dbms_crypto to ${users[i]};
 grant all privileges to ${users[i]};"
     done
     
@@ -752,7 +750,6 @@ alter tablespace SYSAUX nologging;
 
 create user hibernate_orm_test identified by hibernate_orm_test quota unlimited on users;
 grant create session to hibernate_orm_test;
-grant execute on sys.dbms_crypto to hibernate_orm_test;
 grant all privileges to hibernate_orm_test;
 ${create_cmd}
 EOF\""
@@ -770,7 +767,6 @@ oracle_free_setup() {
       create_cmd+="
 create user ${users[i]} identified by hibernate_orm_test quota unlimited on users;
 grant create session to ${users[i]};
-grant execute on sys.dbms_crypto to ${users[i]};
 grant create domain to ${users[i]};
 grant all privileges on schema ${users[i]} to ${users[i]};"
     done
@@ -835,7 +831,6 @@ alter tablespace SYSAUX nologging;
 
 create user hibernate_orm_test identified by hibernate_orm_test quota unlimited on users;
 grant create session to hibernate_orm_test;
-grant execute on sys.dbms_crypto to hibernate_orm_test;
 grant create domain to hibernate_orm_test;
 grant all privileges on schema hibernate_orm_test to hibernate_orm_test;
 ${create_cmd}
@@ -943,7 +938,6 @@ oracle_18() {
     compose_down "oracle"
     compose_up "versioned/oracle-18/docker-compose.yaml"
     oracle_setup
-    oracle_logging_role xepdb1
 }
 
 oracle_21() {
@@ -951,7 +945,6 @@ oracle_21() {
     compose_down "oracle"
     compose_up "versioned/oracle-21/docker-compose.yaml"
     oracle_setup
-    oracle_logging_role xepdb1
 }
 
 oracle_23() {
@@ -959,7 +952,6 @@ oracle_23() {
     compose_down "oracle"
     compose_up "latest/oracle/docker-compose.yaml"
     oracle_free_setup
-    oracle_logging_role freepdb1
 }
 
 ###############################################################################
@@ -1265,6 +1257,7 @@ if [ -z ${1} ]; then
     echo -e "\tcubrid_11_4"
     echo -e "\tcubrid_10_2"
     echo -e "\tdb2"
+    echo -e "\tdb2_non_utc"
     echo -e "\tdb2_12_1"
     echo -e "\tdb2_11_5"
     echo -e "\tdb2_spatial"

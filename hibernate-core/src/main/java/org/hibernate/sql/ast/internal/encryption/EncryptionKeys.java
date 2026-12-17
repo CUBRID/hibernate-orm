@@ -1,103 +1,53 @@
 package org.hibernate.sql.ast.internal.encryption;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import jakarta.annotation.Nullable;
 
+import org.hibernate.HibernateException;
 import org.hibernate.LockMode;
-import org.hibernate.boot.Metadata;
-import org.hibernate.dialect.encryption.spi.EncryptionSupport.KeyMaterial;
-import org.hibernate.encryption.internal.KeyVersions;
-import org.hibernate.encryption.spi.KeyManagementService;
+import org.hibernate.encryption.internal.KeySource;
+import org.hibernate.encryption.internal.VersionedEncryptionOperations;
 import org.hibernate.engine.extension.spi.Extension;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
+import org.hibernate.engine.spi.SharedSessionContractImplementor;
+import org.hibernate.internal.SessionImpl;
+import org.hibernate.internal.StatelessSessionImpl;
 
 /// Shared key material derived once per session factory. Requests for
 /// tenant-specific keys are resolved by the session executing the statement.
 public final class EncryptionKeys implements Extension {
-	public record Request(String entityName, String context, KeyMaterial material, boolean secondary) {
-		Request alternate() {
-			return new Request( entityName, context, material, true );
+	private static final VarHandle KEY_ACCESS;
+
+	static {
+		try {
+			KEY_ACCESS = MethodHandles.privateLookupIn( KeySource.class, MethodHandles.lookup() )
+					.findVarHandle( KeySource.class, "access", KeySource.Access.class );
+		}
+		catch (ReflectiveOperationException e) {
+			throw new ExceptionInInitializerError( e );
 		}
 	}
 
-	private final Map<Request, Object> shared;
-	private final Set<String> tenantEntities;
-	private final Set<String> tenantSuperclasses;
+	private final KeySource.Access access;
+	private final EncryptionPlan plan;
+	private final @Nullable VersionedEncryptionOperations sharedOperations;
 
 	// Tenants sharing a schema also share its coordination row.
 	private final Rotation rotation = new Rotation();
 	private final @Nullable Map<String, Rotation> tenantRotations;
 
-	private EncryptionKeys(
-			Map<Request, Object> shared,
-			Set<String> tenantEntities,
-			Set<String> tenantSuperclasses,
-			boolean separateSchemas
-	) {
-		this.shared = shared;
-		this.tenantEntities = tenantEntities;
-		this.tenantSuperclasses = tenantSuperclasses;
-		tenantRotations = separateSchemas ? new ConcurrentHashMap<>() : null;
-	}
-
-	public static EncryptionKeys create(
-			Metadata metadata,
-			SessionFactoryImplementor factory,
-			Set<EncryptionTransformer> transformers
-	) {
-		final var kms = factory.getServiceRegistry().requireService( KeyManagementService.class );
-		final var versions = new KeyVersions( kms );
-		final var dialect = factory.getJdbcServices().getDialect();
-		final var options = factory.getSessionFactoryOptions();
-		final boolean allTenantSpecific = options.isMultiTenancyEnabled() || options.getTenantSchemaMapper() != null;
-		final var shared = new HashMap<Request, Object>();
-		final var tenantEntities = new HashSet<String>();
-		final var tenantSuperclasses = new HashSet<String>();
-		DerivedKeys key = null;
-		for ( var transformer : transformers ) {
-			final var requests = transformer.initialize( dialect, factory.getTypeConfiguration(), versions );
-			final var entity = metadata.getEntityBinding( transformer.entityName() );
-			if ( entity.getTenantIdProperty() != null ) {
-				// Bulk mutations of a subclass also affect inherited encrypted attributes.
-				if ( tenantEntities.add( entity.getEntityName() ) ) {
-					for ( var subclass : entity.getSubclasses() ) {
-						tenantEntities.add( subclass.getEntityName() );
-					}
-					// Updates are polymorphic, but inserts only target the named entity.
-					for ( var type = entity.getSuperclass(); type != null; type = type.getSuperclass() ) {
-						if ( type.getTenantIdProperty() != null ) {
-							tenantSuperclasses.add( type.getEntityName() );
-						}
-					}
-				}
-			}
-			else if ( !allTenantSpecific ) {
-				if ( key == null ) {
-					key = new DerivedKeys( kms, null );
-				}
-				for ( var request : requests ) {
-					shared.computeIfAbsent( request, key::material );
-				}
-			}
-		}
-		return new EncryptionKeys(
-				shared,
-				Set.copyOf( tenantEntities ),
-				Set.copyOf( tenantSuperclasses ),
-				allTenantSpecific
-		);
-	}
-
-	/// Can this mutation affect tenant-specific encrypted attributes?
-	public boolean requiresTenantValidation(String entityName, boolean polymorphic) {
-		return tenantEntities.contains( entityName ) || polymorphic && tenantSuperclasses.contains( entityName );
+	public EncryptionKeys(SessionFactoryImplementor factory, EncryptionPlan plan) {
+		this.plan = plan;
+		access = (KeySource.Access) KEY_ACCESS.get( factory.getServiceRegistry().requireService( KeySource.class ) );
+		sharedOperations = plan.sharedContexts.isEmpty() ? null
+				: access.forSharedData().open( plan.versions, plan.sharedContexts );
+		tenantRotations = plan.separateSchemas ? new ConcurrentHashMap<>() : null;
 	}
 
 	Rotation rotation(@Nullable String tenant) {
@@ -106,7 +56,7 @@ public final class EncryptionKeys implements Extension {
 				: tenantRotations.computeIfAbsent( tenant, key -> new Rotation() );
 	}
 
-	static final class Rotation {
+	final class Rotation {
 		private volatile boolean initialized;
 		private volatile boolean switched;
 
@@ -115,11 +65,10 @@ public final class EncryptionKeys implements Extension {
 				return true;
 			}
 			final var context = factory.getSqlStringGenerationContext();
-			final var versions = new KeyVersions( factory.getServiceRegistry().requireService( KeyManagementService.class ) );
 			if ( !initialized ) {
-				KeyRotationPhase.initialize( connection, context, versions );
+				KeyRotationPhase.initialize( connection, context, plan.versions );
 			}
-			return KeyRotationPhase.resolve( connection, context, versions, LockMode.PESSIMISTIC_READ )
+			return KeyRotationPhase.resolve( connection, context, plan.versions, LockMode.PESSIMISTIC_READ )
 					!= KeyRotationPhase.PREPARED;
 		}
 
@@ -134,7 +83,36 @@ public final class EncryptionKeys implements Extension {
 		}
 	}
 
-	@Nullable Object get(Request request) {
-		return shared.get( request );
+	record AttributeOperations(int slot, VersionedEncryptionOperations operations) {}
+
+	static AttributeOperations operations(
+			SharedSessionContractImplementor session,
+			EncryptionTransformer transformer
+	) {
+		// Only Hibernate sessions have a validated tenant and a factory fixed at construction.
+		if ( !(session instanceof SessionImpl || session instanceof StatelessSessionImpl) ) {
+			throw new HibernateException( "Encrypted attributes require a Hibernate session" );
+		}
+		session.checkOpen();
+		final var keys = session.getFactory().getExtension( EncryptionKeys.class );
+		assert keys != null;
+		final var attribute = keys.plan.attribute( transformer );
+		final var operations = attribute.tenantSpecific()
+				? SessionEncryptionKeys.get( session ).operations( session, () -> keys.tenantOperations( session ) )
+				: keys.sharedOperations;
+		return new AttributeOperations( attribute.slot(), operations );
+	}
+
+	private VersionedEncryptionOperations tenantOperations(SharedSessionContractImplementor session) {
+		if ( session.isRootTenant() ) {
+			throw new HibernateException( "A root tenant cannot access tenant-specific @Encrypted attributes" );
+		}
+		// A mapped identifier may have changed since the session was opened.
+		final var factory = session.getFactory();
+		return access.forTenant(
+				session.getTenantIdentifierValue(),
+				factory.getCurrentTenantIdentifierResolver(),
+				factory.getTenantIdentifierJavaType()
+		).open( plan.versions, plan.tenantContexts );
 	}
 }

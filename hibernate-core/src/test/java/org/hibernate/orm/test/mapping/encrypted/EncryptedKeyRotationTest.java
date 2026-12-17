@@ -15,7 +15,6 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-import jakarta.annotation.Nonnull;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
@@ -29,12 +28,12 @@ import org.hibernate.boot.model.naming.Identifier;
 import org.hibernate.boot.model.naming.NamingHelper;
 import org.hibernate.boot.registry.StandardServiceRegistryBuilder;
 import org.hibernate.boot.spi.SessionFactoryBuilderService;
-import org.hibernate.dialect.CockroachDialect;
 import org.hibernate.dialect.H2Dialect;
 import org.hibernate.dialect.OracleDialect;
 import org.hibernate.dialect.PostgreSQLDialect;
-import org.hibernate.dialect.SQLServerDialect;
-import org.hibernate.encryption.spi.KeyManagementService;
+import org.hibernate.encryption.spi.KeyManager;
+import org.hibernate.encryption.spi.KeyRequest;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.testing.orm.junit.RequiresDialect;
 import org.hibernate.tool.hbm2ddl.KeyRotation;
 import org.hibernate.tool.hbm2ddl.SchemaExport;
@@ -58,7 +57,6 @@ import org.hibernate.testing.orm.junit.SessionFactory;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
 import org.hibernate.testing.orm.junit.Setting;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -67,7 +65,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hibernate.cfg.EncryptionSettings.ENCRYPTION_KEY;
-import static org.hibernate.cfg.EncryptionSettings.ENCRYPTION_KEY_MANAGEMENT_SERVICE;
+import static org.hibernate.cfg.EncryptionSettings.ENCRYPTION_KEY_MANAGER;
 import static org.hibernate.cfg.EncryptionSettings.ENCRYPTION_KEY_VERSION;
 import static org.hibernate.cfg.EncryptionSettings.ENCRYPTION_NEXT_KEY;
 import static org.hibernate.cfg.JdbcSettings.CONNECTION_PROVIDER;
@@ -78,7 +76,7 @@ import static org.hibernate.cfg.SchemaToolingSettings.JAKARTA_HBM2DDL_SCRIPTS_AC
 import static org.hibernate.cfg.SchemaToolingSettings.SCHEMA_MANAGEMENT_TOOL;
 import static org.hibernate.orm.test.mapping.encrypted.EncryptedAttributeTest.KEY;
 
-@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsEncryption.class)
+@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsKeyRotation.class)
 @ServiceRegistry(settings = @Setting(name = ENCRYPTION_KEY, value = KEY))
 @DomainModel(annotatedClasses = { EncryptedKeyRotationTest.Customer.class, EncryptedKeyRotationTest.Contact.class })
 @SessionFactory
@@ -86,11 +84,6 @@ import static org.hibernate.orm.test.mapping.encrypted.EncryptedAttributeTest.KE
 class EncryptedKeyRotationTest {
 	static final String NEW_KEY = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=";
 	private static final byte[] DATA = { 0, 1, -1, 0, 42 };
-
-	@BeforeAll
-	void prepare(SessionFactoryScope scope) {
-		EncryptionTestSupport.prepare( scope );
-	}
 
 	@AfterEach
 	void cleanup(SessionFactoryScope scope) {
@@ -135,16 +128,16 @@ class EncryptedKeyRotationTest {
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
 	void prepareWithoutKeys(SessionFactoryScope scope) {
 		scope.inTransaction( session -> session.persist( new Customer( 1 ) ) );
-		// Even a configured service must not be instantiated by standalone preparation.
+		// Even a configured key manager must not be instantiated by standalone preparation.
 		try ( var registry = new StandardServiceRegistryBuilder()
-				.applySetting( ENCRYPTION_KEY_MANAGEMENT_SERVICE, "unavailable.KeyManagementService" )
+				.applySetting( ENCRYPTION_KEY_MANAGER, "unavailable.KeyManager" )
 				.build() ) {
 			final var metadata = new MetadataSources( registry ).addAnnotatedClass( Customer.class ).buildMetadata();
 			final var export = new SchemaExport();
 			export.beginKeyRotation( EnumSet.of( TargetType.DATABASE ), metadata );
 			export.beginKeyRotation( EnumSet.of( TargetType.DATABASE ), metadata );
 			assertThat( stored( scope.getSessionFactory(), "email_idx_old", 1 ) ).isNull();
-			try ( var factory = factory( customKeyManagementService( 1, 7 ), Customer.class ) ) {
+			try ( var factory = factory( customKeyManager( 1, 7 ), Customer.class ) ) {
 				factory.getSchemaManager().executeKeyRotation().toCompletableFuture().join();
 				assertThat( stored( factory, "email", 1 )[1] ).isEqualTo( (byte) 7 );
 			}
@@ -329,6 +322,29 @@ class EncryptedKeyRotationTest {
 
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
+	void rotationIndexesBelongToFactory() {
+		try ( var registry = rotation().build() ) {
+			final var metadata = new MetadataSources( registry ).addAnnotatedClass( Customer.class ).buildMetadata();
+			final var table = metadata.getEntityBinding( Customer.class.getName() ).getTable();
+			final var column = table.getColumn( Identifier.toIdentifier( "email" ) );
+			assertThat( column.getValueTransformer().getIndex() ).isNull();
+			try ( var factory = metadata.buildSessionFactory() ) {
+				final var customer = factory.unwrap( SessionFactoryImplementor.class )
+						.getMappingMetamodel().getEntityDescriptor( Customer.class );
+				final var email = customer.findAttributeMapping( "email" ).asBasicValuedModelPart().getValueTransformer();
+				final var data = customer.findAttributeMapping( "data" ).asBasicValuedModelPart().getValueTransformer();
+				assertThat( email.getIndex().alternate() ).isNotNull();
+				assertThat( email.getWriteIndexes() ).hasSize( 2 );
+				assertThat( data.getIndex().alternate() ).isNotNull();
+				assertThat( data.getWriteIndexes() ).hasSize( 1 );
+				assertThat( column.getValueTransformer().getIndex() ).isNull();
+				assertThat( column.getValueTransformer().getWriteIndexes() ).isEmpty();
+			}
+		}
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
 	void rollingDeployment(SessionFactoryScope scope) {
 		scope.inTransaction( session -> session.persist( new Customer( 1 ) ) );
 		final var index = stored( scope.getSessionFactory(), "email_idx", 1 );
@@ -438,7 +454,7 @@ class EncryptedKeyRotationTest {
 	void rollbackOfFirstWriter(SessionFactoryScope scope) {
 		final var manager = scope.getSessionFactory().getSchemaManager();
 		manager.beginKeyRotation().toCompletableFuture().join();
-		try ( var factory = factory( customKeyManagementService( 1, 7 ), Customer.class ) ) {
+		try ( var factory = factory( customKeyManager( 1, 7 ), Customer.class ) ) {
 			// A rollback must leave the same factory able to initialize the next transaction.
 			for ( int attempt = 0; attempt < 2; attempt++ ) {
 				try ( var session = factory.openSession() ) {
@@ -641,21 +657,18 @@ class EncryptedKeyRotationTest {
 				var prepared = factory( rotation(), Contact.class ) ) {
 			// Neither component is unique on its own.
 			factory.inTransaction( session -> {
-				session.createMutationQuery(
-						"insert into Contact (id, region, handle) values (2, 'US', 'alice')" ).executeUpdate();
-				session.createMutationQuery( "insert into Contact (id, region, handle) "
-						+ "select 3, region, 'bob' from Contact where id = 1" ).executeUpdate();
+				session.persist( new Contact( 2, "US", "alice" ) );
+				session.persist( new Contact( 3, "EU", "bob" ) );
 			} );
 			assertThatThrownBy( () -> factory.inTransaction( session ->
-					session.createMutationQuery( "update Contact set handle = 'alice' where id = 3" )
-							.executeUpdate() ) ).isInstanceOf( PersistenceException.class );
+					session.find( Contact.class, 3 ).handle = "alice" ) ).isInstanceOf( PersistenceException.class );
 			factory.inTransaction( session -> {
-				session.createMutationQuery( "update Contact set handle = 'carol' where id = 3" ).executeUpdate();
+				session.find( Contact.class, 3 ).handle = "carol";
 				final var ids = session.createSelectionQuery(
 						"select id from Contact where handle = 'alice'", Integer.class ).getResultList();
 				assertThat( ids ).containsExactlyInAnyOrder( 1, 2 );
 			} );
-			// The old writer must see the hashes maintained by both bulk insert and update.
+			// The old writer must see the hashes maintained by both insert and update.
 			assertThatThrownBy( () -> prepared.inTransaction( session ->
 					session.persist( new Contact( 4, "US", "alice" ) ) ) ).isInstanceOf( PersistenceException.class );
 			assertThatThrownBy( () -> prepared.inTransaction( session ->
@@ -719,12 +732,8 @@ class EncryptedKeyRotationTest {
 	}
 
 	@Test
-	@RequiresDialect(PostgreSQLDialect.class)
-	@RequiresDialect(CockroachDialect.class)
-	@RequiresDialect(OracleDialect.class)
-	@RequiresDialect(SQLServerDialect.class)
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
-	void decryptOncePerIndexedColumn(SessionFactoryScope scope) {
+	void rotateWithoutSqlCryptography(SessionFactoryScope scope) {
 		scope.inTransaction( session -> session.persist( new Customer( 1 ) ) );
 		final var provider = new PreparedStatementSpyConnectionProvider();
 		final var settings = rotation().applySetting( CONNECTION_PROVIDER, provider );
@@ -735,8 +744,7 @@ class EncryptedKeyRotationTest {
 					.filteredOn( sql -> sql.startsWith( "update encrypted_customer set " ) )
 					.hasSize( 2 )
 					.allSatisfy( sql -> assertThat( sql )
-							.containsOnlyOnce( "decrypt" )
-							.doesNotContain( "convert_to(", "convert_from(", "utl_i18n." ) );
+							.doesNotContainIgnoringCase( "encrypt(", "decrypt(", "hmac(", "hashbytes(", "bypassphrase(" ) );
 		}
 		try ( var retired = retiredFactory() ) {
 			check( retired, 1 );
@@ -759,23 +767,21 @@ class EncryptedKeyRotationTest {
 			provider.clear();
 			final var batches = new ArrayList<Integer>();
 			provider.spyContext.registerCallback( (statement, method, args, result) -> {
-				if ( method.getName().equals( "executeUpdate" ) ) {
+				if ( method.getName().equals( "executeBatch" ) ) {
 					final var sql = provider.getPreparedStatementsAndSql().get( statement );
 					if ( sql != null && sql.startsWith( "update encrypted_customer set " )
 							&& sql.contains( "email_idx" ) && !sql.contains( "email_idx_old" ) ) {
-						batches.add( (Integer) result );
+						batches.add( ( (int[]) result ).length );
 					}
 				}
 			} );
 			switched.getSchemaManager().executeKeyRotation().toCompletableFuture().join();
 			assertThat( batches ).containsExactly( 100, 100, 100, 100, 100, 100, 5 );
-			// No page of identifiers should cross the JDBC connection, even
-			// while copying the temporary unique blind index.
 			assertThat( provider.getPreparedSQLStatements() )
-					.noneMatch( sql -> sql.startsWith( "select id from encrypted_customer" ) )
-					.filteredOn( sql -> sql.startsWith( "update encrypted_customer set " ) )
+					.filteredOn( sql -> sql.startsWith( "update encrypted_customer set " )
+							&& !sql.contains( "email_idx_old" ) )
 					.isNotEmpty()
-					.allSatisfy( sql -> assertThat( sql ).doesNotContain( "id=?" ) );
+					.allSatisfy( sql -> assertThat( sql ).contains( "id=?" ) );
 		}
 		try ( var retired = retiredFactory() ) {
 			retired.inTransaction( session -> {
@@ -894,8 +900,8 @@ class EncryptedKeyRotationTest {
 		} ) );
 	}
 
-	private static StandardServiceRegistryBuilder customKeyManagementService(int current, Integer next) {
-		final var kms = new KeyManagementService() {
+	private static StandardServiceRegistryBuilder customKeyManager(int current, Integer next) {
+		final var keyManager = new KeyManager() {
 			@Override
 			public int getCurrentVersion() {
 				return current;
@@ -907,39 +913,38 @@ class EncryptedKeyRotationTest {
 			}
 
 			@Override
-			@Nonnull
-			public byte[] getKey(String tenantIdentifier, int version) {
-				assertThat( tenantIdentifier ).isNull();
-				return switch ( version ) {
+			public void supplyKey(KeyRequest request) {
+				assertThat( request.tenantIdentifier() ).isNull();
+				request.supply( switch ( request.version() ) {
 					case 1 -> Base64.getDecoder().decode( KEY );
 					case 7 -> Base64.getDecoder().decode( NEW_KEY );
 					case 22 -> new byte[32];
-					default -> throw new AssertionError( version );
-				};
+					default -> throw new AssertionError( request.version() );
+				} );
 			}
 		};
-		return new StandardServiceRegistryBuilder().applySetting( ENCRYPTION_KEY_MANAGEMENT_SERVICE, kms );
+		return new StandardServiceRegistryBuilder().applySetting( ENCRYPTION_KEY_MANAGER, keyManager );
 	}
 
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
-	void customKeyManagementService(SessionFactoryScope scope) {
+	void customKeyManager(SessionFactoryScope scope) {
 		scope.getSessionFactory().getSchemaManager().beginKeyRotation().toCompletableFuture().join();
 		scope.inTransaction( session -> session.persist( new Customer( 1 ) ) );
-		try ( var factory = factory( customKeyManagementService( 1, 7 ), Customer.class ) ) {
+		try ( var factory = factory( customKeyManager( 1, 7 ), Customer.class ) ) {
 			check( factory, 1 );
 			factory.inTransaction( session -> session.persist( new Customer( 2 ) ) );
-			rejectWriter( customKeyManagementService( 1, 22 ) );
+			rejectWriter( customKeyManager( 1, 22 ) );
 			assertThat( stored( factory, "email", 2 )[1] ).isEqualTo( (byte) 1 );
 			factory.getSchemaManager().executeKeyRotation().toCompletableFuture().join();
 			factory.inTransaction( session -> session.persist( new Customer( 3 ) ) );
 			assertThat( stored( factory, "email", 3 )[1] ).isEqualTo( (byte) 7 );
 		}
-		try ( var factory = factory( customKeyManagementService( 7, 22 ), Customer.class ) ) {
+		try ( var factory = factory( customKeyManager( 7, 22 ), Customer.class ) ) {
 			check( factory, 1 );
 			factory.getSchemaManager().executeKeyRotation().toCompletableFuture().join();
 		}
-		try ( var factory = factory( customKeyManagementService( 22, null ), Customer.class ) ) {
+		try ( var factory = factory( customKeyManager( 22, null ), Customer.class ) ) {
 			for ( int id : List.of( 1, 2, 3 ) ) {
 				assertThat( stored( factory, "email", id )[1] ).isEqualTo( (byte) 22 );
 				check( factory, id );
@@ -951,10 +956,10 @@ class EncryptedKeyRotationTest {
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
 	void rejectsInvalidConfigurations() {
-		assertThatThrownBy( () -> factory( customKeyManagementService( 1, 1 ), Customer.class ) )
+		assertThatThrownBy( () -> factory( customKeyManager( 1, 1 ), Customer.class ) )
 				.hasStackTraceContaining( "distinct versions" );
 		for ( int invalid : List.of( 0, 256 ) ) {
-			assertThatThrownBy( () -> factory( customKeyManagementService( 1, invalid ), Customer.class ) )
+			assertThatThrownBy( () -> factory( customKeyManager( 1, invalid ), Customer.class ) )
 					.hasStackTraceContaining( "key version" );
 			assertThatThrownBy( () -> factory( rotation().applySetting( ENCRYPTION_KEY_VERSION, invalid ), Customer.class ) )
 					.hasStackTraceContaining( "key version" )

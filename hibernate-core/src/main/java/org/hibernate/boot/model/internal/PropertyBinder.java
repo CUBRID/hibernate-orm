@@ -1099,6 +1099,7 @@ public class PropertyBinder {
 			boolean isIdentifierMapper,
 			AnnotatedColumns columns) {
 		checkVersionProperty( propertyHolder, isIdentifierMapper );
+		forceColumnsNotNull( "Version property", propertyHolder, inferredData, columns );
 		final var rootClass = (RootClass) propertyHolder.getPersistentClass();
 		setColumns( columns );
 		final var property = makePropertyValueAndBind();
@@ -1173,6 +1174,11 @@ public class PropertyBinder {
 			isComposite = isEmbedded( memberDetails, returnedClass );
 		}
 
+		// Apply the constraint to the columns selected by @MapsId or @IdClass.
+		if ( nullability == Nullability.FORCED_NOT_NULL ) {
+			forceColumnsNotNull( "Identifier property", propertyHolder, inferredData, actualColumns );
+		}
+
 		final var propertyBinder = propertyBinder(
 				propertyHolder,
 				nullability,
@@ -1225,7 +1231,10 @@ public class PropertyBinder {
 			AnnotatedColumns actualColumns,
 			PropertyData overridingProperty) {
 
-		final var compositeUserType = resolveCompositeUserType( inferredData, buildingContext );
+		final var compositeUserType = TimeZoneStorageHelper.withinAggregate(
+				resolveCompositeUserType( inferredData, buildingContext ),
+				propertyHolder
+		);
 
 		final var memberDetails = inferredData.getAttributeMember();
 		if ( isComposite || compositeUserType != null ) {
@@ -1389,8 +1398,13 @@ public class PropertyBinder {
 			Nullability nullability,
 			MemberDetails property,
 			AnnotatedColumns columns) {
-		if ( shouldForceNotNull( nullability, isExplicitlyOptional( property ) ) ) {
-			forceColumnsNotNull( propertyHolder, inferredData, columns );
+		if ( isId() || nullability == Nullability.NO_CONSTRAINT && !isExplicitlyOptional( property ) ) {
+			forceColumnsNotNull(
+					isId() ? "Identifier property" : "Non-optional property",
+					propertyHolder,
+					inferredData,
+					columns
+			);
 		}
 
 		setLazy( isLazy( property ) );
@@ -1398,22 +1412,18 @@ public class PropertyBinder {
 		makePropertyValueAndBind();
 	}
 
-	private void forceColumnsNotNull(
+	private static void forceColumnsNotNull(
+			String kind,
 			PropertyHolder holder,
 			PropertyData data,
 			AnnotatedColumns columns) {
 		for ( AnnotatedColumn column : columns.getColumns() ) {
-			if ( isId() && column.isFormula() ) {
-				throw new CannotForceNonNullableException( "Identifier property '"
-						+ getPath( holder, data ) + "' cannot map to a '@Formula'" );
+			if ( column.isFormula() ) {
+				throw new CannotForceNonNullableException( kind + " '"
+						+ getPath( holder, data ) + "' cannot map to a formula" );
 			}
 			column.forceNotNull();
 		}
-	}
-
-	private boolean shouldForceNotNull(Nullability nullability, boolean optional) {
-		return isId()
-			|| !optional && nullability != Nullability.FORCED_NULL;
 	}
 
 	/**

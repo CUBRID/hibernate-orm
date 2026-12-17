@@ -20,7 +20,6 @@ import org.hibernate.testing.orm.junit.SessionFactory;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
 import org.hibernate.testing.orm.junit.Setting;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -31,7 +30,7 @@ import static org.hibernate.testing.orm.junit.DialectContext.awaitTimestampTick;
 /// A revision in the history table is a copy of the ciphertext held by the
 /// current row, both when it is opened and when it is refreshed by a change
 /// to an excluded attribute, and reading at an instant decrypts it.
-@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsEncryption.class)
+@RequiresDialectFeature(feature = DialectFeatureChecks.PreservesTrailingZeroBytes.class)
 @ServiceRegistry(settings = {
 		@Setting(name = AvailableSettings.ENCRYPTION_KEY, value = EncryptedAttributeTest.KEY),
 		@Setting(name = StateManagementSettings.TEMPORAL_TABLE_STRATEGY, value = "HISTORY_TABLE")
@@ -43,11 +42,6 @@ class EncryptedHistoryTest {
 	private static final String OPEN_REVISION = "select %s from encrypted_temporal_secret_history where superseded is null";
 	private static final String CLOSED_REVISION = "select %s from encrypted_temporal_secret_history where superseded is not null";
 
-	@BeforeAll
-	void prepare(SessionFactoryScope scope) {
-		EncryptionTestSupport.prepare( scope );
-	}
-
 	@AfterEach
 	void clean(SessionFactoryScope scope) {
 		scope.dropData();
@@ -55,6 +49,7 @@ class EncryptedHistoryTest {
 
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsKeyRotation.class)
 	void executeKeyRotation(SessionFactoryScope scope) {
 		scope.inTransaction( session -> session.persist( new TemporalSecret( 1, "first", "a" ) ) );
 		awaitTimestampTick();

@@ -2,27 +2,25 @@ package org.hibernate.sql.ast.internal.encryption;
 
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.function.Supplier;
 
 import jakarta.transaction.Status;
 import jakarta.transaction.Synchronization;
 
 import org.hibernate.HibernateException;
-import org.hibernate.encryption.spi.KeyManagementService;
+import org.hibernate.SessionEventListener;
+import org.hibernate.encryption.internal.VersionedEncryptionOperations;
 import org.hibernate.engine.extension.spi.Extension;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
-import org.hibernate.sql.ast.internal.encryption.EncryptionKeys.Request;
 
 /// Derived keys for the lifetime of a stateful or stateless session.
 /// Only the request may be retained by a cached query plan.
-final class SessionEncryptionKeys implements Extension {
+final class SessionEncryptionKeys implements Extension, SessionEventListener {
 	static SessionEncryptionKeys get(SharedSessionContractImplementor session) {
 		return session.getOrCreateExtension( SessionEncryptionKeys.class, SessionEncryptionKeys::new );
 	}
 
-	private final Map<Request, Object> values = new HashMap<>();
-	private DerivedKeys tenantKey;
+	private transient VersionedEncryptionOperations operations;
 	private Boolean useNext;
 
 	// All encrypted writes in a transaction must use the same key.
@@ -55,28 +53,19 @@ final class SessionEncryptionKeys implements Extension {
 		return useNext;
 	}
 
-	Object resolve(Request request, SharedSessionContractImplementor session) {
-		final var cached = values.get( request );
-		if ( cached != null ) {
-			return cached;
+	VersionedEncryptionOperations operations(
+			SharedSessionContractImplementor session,
+			Supplier<VersionedEncryptionOperations> creator
+	) {
+		if ( operations == null ) {
+			operations = creator.get();
+			session.getEventListenerManager().addListener( this );
 		}
-		final var value = tenantKey( session ).material( request );
-		values.put( request, value );
-		return value;
+		return operations;
 	}
 
-	private DerivedKeys tenantKey(SharedSessionContractImplementor session) {
-		if ( tenantKey == null ) {
-			if ( session.isRootTenant() ) {
-				throw new HibernateException( "A root tenant cannot access tenant-specific @Encrypted attributes" );
-			}
-			final var tenant = session.getTenantIdentifier();
-			if ( tenant == null ) {
-				throw new HibernateException( "Tenant-specific encryption requires a tenant identifier" );
-			}
-			final var kms = session.getFactory().getServiceRegistry().requireService( KeyManagementService.class );
-			tenantKey = new DerivedKeys( kms, tenant );
-		}
-		return tenantKey;
+	@Override
+	public void end() {
+		operations = null;
 	}
 }

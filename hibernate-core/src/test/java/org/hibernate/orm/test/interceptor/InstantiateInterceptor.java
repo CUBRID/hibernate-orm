@@ -3,12 +3,11 @@ package org.hibernate.orm.test.interceptor;
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 
-import org.hibernate.CallbackException;
 import org.hibernate.Interceptor;
 import org.hibernate.metamodel.RepresentationMode;
 
 public class InstantiateInterceptor implements Interceptor {
-	private String injectedString;
+	private final String injectedString;
 
 	public InstantiateInterceptor(String injectedString) {
 		this.injectedString = injectedString;
@@ -19,7 +18,7 @@ public class InstantiateInterceptor implements Interceptor {
 	public Object instantiate(
 			@Nonnull String entityName,
 			@Nonnull RepresentationMode entityMode,
-			@Nullable Object id) throws CallbackException {
+			@Nullable Object id) {
 		if ( ! "org.hibernate.orm.test.interceptor.User".equals( entityName ) ) {
 			return null;
 		}

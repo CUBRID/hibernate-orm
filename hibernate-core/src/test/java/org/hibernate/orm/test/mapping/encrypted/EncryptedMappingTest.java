@@ -11,6 +11,7 @@ import jakarta.persistence.Embeddable;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 
+import org.hibernate.Length;
 import org.hibernate.MappingException;
 import org.hibernate.annotations.ColumnDefault;
 import org.hibernate.annotations.Encrypted;
@@ -27,11 +28,12 @@ import org.hibernate.dialect.MySQLDialect;
 import org.hibernate.dialect.OracleDialect;
 import org.hibernate.dialect.PostgreSQLDialect;
 import org.hibernate.dialect.SpannerPostgreSQLDialect;
-import org.hibernate.encryption.spi.KeyManagementService;
-import org.hibernate.mapping.BasicValue;
+import org.hibernate.dialect.SybaseASEDialect;
+import org.hibernate.encryption.spi.KeyManager;
 import org.hibernate.testing.jdbc.ConnectionProviderDelegate;
 import org.hibernate.testing.orm.junit.Jira;
 import org.hibernate.testing.orm.junit.RequiresDialect;
+import org.hibernate.tool.schema.spi.SchemaManagementException;
 import org.hibernate.type.SqlTypes;
 import org.junit.jupiter.api.Test;
 
@@ -41,57 +43,67 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class EncryptedMappingTest {
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
-	void unknownExecutionMode() {
-		try ( var registry = builder().applySetting( AvailableSettings.ENCRYPTION_EXECUTION, "unknown" ).build() ) {
-			final var sources = new MetadataSources( registry ).addAnnotatedClass( EncryptedAttributeTest.Secret.class );
-			assertThatThrownBy( sources::buildMetadata )
-					.hasStackTraceContaining( AvailableSettings.ENCRYPTION_EXECUTION );
-		}
-	}
-
-	@Test
 	void oracleRawStorage() {
 		for ( boolean extended : new boolean[] { false, true } ) {
 			try ( var registry = builder()
 					.applySetting( AvailableSettings.DIALECT, OracleDialect.class.getName() )
 					.applySetting( DialectSpecificSettings.ORACLE_EXTENDED_STRING_SIZE, extended ).build() ) {
 				final var metadata = new MetadataSources( registry )
-						.addAnnotatedClass( EncryptedAttributeTest.Secret.class ).buildMetadata();
-				final var entity = metadata.getEntityBinding( EncryptedAttributeTest.Secret.class.getName() );
-				for ( String name : new String[] { "text", "data" } ) {
-					final var column = entity.getProperty( name ).getValue().getColumns().get( 0 );
-					assertThat( column.getSqlTypeCode() ).isEqualTo( SqlTypes.VARBINARY );
-					assertThat( column.getSqlType() ).isEqualTo( extended ? "raw(32767)" : "raw(2000)" );
-				}
-			}
-		}
-	}
-
-	@Test
-	void binaryStorage() {
-		try ( var registry = builder().build() ) {
-			final var metadata = new MetadataSources( registry )
-					.addAnnotatedClass( EncryptedAttributeTest.Secret.class ).buildMetadata();
-			final var entity = metadata.getEntityBinding( EncryptedAttributeTest.Secret.class.getName() );
-			for ( String name : new String[] { "text", "data" } ) {
-				final var value = (BasicValue) entity.getProperty( name ).getValue();
-				assertThat( value.getColumns().get( 0 ).getSqlTypeCode() ).isEqualTo( SqlTypes.LONG32VARBINARY );
-				assertThat( value.getColumns().get( 0 ).getSqlType() ).isEqualTo( "bytea" );
+						.addAnnotatedClass( SizedSecret.class ).buildMetadata();
+				final var table = metadata.getEntityBinding( SizedSecret.class.getName() ).getTable();
+				assertThat( table.getColumn( Identifier.toIdentifier( "text" ) ).getSqlType() ).isEqualTo( "raw(146)" );
+				assertThat( table.getColumn( Identifier.toIdentifier( "data" ) ).getSqlType() ).isEqualTo( "raw(82)" );
+				assertThat( table.getColumn( Identifier.toIdentifier( "largeData" ) ).getSqlType() )
+						.isEqualTo( extended ? "raw(8258)" : "blob" );
 			}
 		}
 	}
 
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
+	void binaryStorage() {
+		try ( var registry = builder().build() ) {
+			final var metadata = new MetadataSources( registry )
+					.addAnnotatedClass( SizedSecret.class ).buildMetadata();
+			final var table = metadata.getEntityBinding( SizedSecret.class.getName() ).getTable();
+			final var text = table.getColumn( Identifier.toIdentifier( "text" ) );
+			final var data = table.getColumn( Identifier.toIdentifier( "data" ) );
+			assertThat( text.getSqlTypeCode() ).isEqualTo( SqlTypes.VARBINARY );
+			assertThat( data.getSqlTypeCode() ).isEqualTo( SqlTypes.VARBINARY );
+			assertThat( text.getSqlType() ).isEqualTo( "bytea" );
+			assertThat( data.getSqlType() ).isEqualTo( "bytea" );
+			assertThat( text.getLength() ).isEqualTo( 146 );
+			assertThat( data.getLength() ).isEqualTo( 82 );
+			assertThat( table.getColumn( Identifier.toIdentifier( "defaultText" ) ).getLength() ).isEqualTo( 1074 );
+			assertThat( table.getColumn( Identifier.toIdentifier( "defaultData" ) ).getLength() ).isEqualTo( 306 );
+			assertThat( table.getColumn( Identifier.toIdentifier( "longText" ) ).getLength() ).isEqualTo( Length.LONG32 );
+			assertThat( table.getColumn( Identifier.toIdentifier( "custom" ) ).getSqlType() ).isEqualTo( "custom_binary" );
+		}
+	}
+
+	@Entity(name = "SizedSecret")
+	static class SizedSecret {
+		@Id int id;
+		@Encrypted @Column(length = 20) String text;
+		@Encrypted @Column(length = 16) byte[] data;
+		@Encrypted @Column(length = 8192) byte[] largeData;
+		@Encrypted @Column(length = Length.LONG32) String longText;
+		@Encrypted String defaultText;
+		@Encrypted byte[] defaultData;
+		@Encrypted @Column(columnDefinition = "custom_binary") byte[] custom;
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
 	void keyScopedToSessionFactory() {
 		final var requests = new AtomicInteger();
-		final KeyManagementService kms = (tenantIdentifier, version) -> {
+		final KeyManager keyManager = request -> {
 			requests.incrementAndGet();
-			assertThat( version ).isOne();
-			return new byte[32];
+			assertThat( request.version() ).isOne();
+			request.supply( new byte[32] );
 		};
 		try ( var registry = builder()
-				.applySetting( AvailableSettings.ENCRYPTION_KEY_MANAGEMENT_SERVICE, kms )
+				.applySetting( AvailableSettings.ENCRYPTION_KEY_MANAGER, keyManager )
 				.disableAutoClose().build() ) {
 			for ( int i = 0; i < 2; i++ ) {
 				final var metadata = new MetadataSources( registry )
@@ -107,20 +119,21 @@ class EncryptedMappingTest {
 
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
-	void keyManagementServiceSetting() {
-		for ( Object kms : new Object[] {
-				KeyManagementServiceTest.TestKeyManagementService.class.getName(),
-				KeyManagementServiceTest.TestKeyManagementService.class,
-				new KeyManagementServiceTest.TestKeyManagementService()
+	void keyManagerSetting() {
+		for ( Object keyManager : new Object[] {
+				KeyManagerTest.TestKeyManager.class.getName(),
+				KeyManagerTest.TestKeyManager.class,
+				new KeyManagerTest.TestKeyManager()
 		} ) {
 			try ( var registry = builder()
 					.applySetting( AvailableSettings.ENCRYPTION_KEY, "" )
-					.applySetting( AvailableSettings.ENCRYPTION_KEY_MANAGEMENT_SERVICE, kms )
+					.applySetting( AvailableSettings.ENCRYPTION_KEY_MANAGER, keyManager )
 					.build() ) {
 				final var metadata = new MetadataSources( registry )
 						.addAnnotatedClass( EncryptedAttributeTest.Secret.class ).buildMetadata();
 				try ( var factory = metadata.buildSessionFactory() ) {
 					assertThat( factory.isOpen() ).isTrue();
+					assertThat( factory.getProperties() ).containsEntry( AvailableSettings.ENCRYPTION_KEY_MANAGER, "****" );
 				}
 			}
 		}
@@ -128,10 +141,10 @@ class EncryptedMappingTest {
 
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
-	void keyManagementServiceSuppliesWrongSize() {
-		final KeyManagementService kms = (tenantIdentifier, version) -> new byte[16];
+	void keyManagerSuppliesWrongSize() {
+		final KeyManager keyManager = request -> request.supply( new byte[16] );
 		try ( var registry = builder()
-				.applySetting( AvailableSettings.ENCRYPTION_KEY_MANAGEMENT_SERVICE, kms )
+				.applySetting( AvailableSettings.ENCRYPTION_KEY_MANAGER, keyManager )
 				.build() ) {
 			assertThatThrownBy( () -> new MetadataSources( registry )
 					.addAnnotatedClass( EncryptedAttributeTest.Secret.class ).buildMetadata().buildSessionFactory() )
@@ -171,26 +184,52 @@ class EncryptedMappingTest {
 
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
-	void unsupportedDialect() {
+	void rejectsLossyBinaryStorage() {
 		try ( var registry = builder()
-				.applySetting( AvailableSettings.DIALECT, SpannerPostgreSQLDialect.class.getName() ).build() ) {
+				.applySetting( AvailableSettings.DIALECT, SybaseASEDialect.class.getName() ).build() ) {
 			assertThatThrownBy( () -> new MetadataSources( registry )
 					.addAnnotatedClass( EncryptedAttributeTest.Secret.class ).buildMetadata() )
-					.isInstanceOf( MappingException.class ).hasStackTraceContaining( "is not supported" );
+					.isInstanceOf( MappingException.class )
+					.hasStackTraceContaining( "preserves trailing zero bytes" );
 		}
 	}
 
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
-	void h2AliasesOnlyForEncryptedAttributes() {
+	void encryptionWithoutKeyRotation() {
+		try ( var registry = builder()
+				.applySetting( AvailableSettings.DIALECT, SpannerPostgreSQLDialect.class.getName() ).build();
+				var factory = new MetadataSources( registry )
+						.addAnnotatedClass( EncryptedAttributeTest.Secret.class ).buildMetadata().buildSessionFactory() ) {
+			assertThatThrownBy( () -> factory.getSchemaManager().beginKeyRotation().toCompletableFuture().join() )
+					.hasCauseInstanceOf( SchemaManagementException.class )
+					.hasStackTraceContaining( "Key rotation is not supported" );
+		}
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
+	void nextKeyRequiresRotationSupport() {
+		try ( var registry = builder()
+				.applySetting( AvailableSettings.DIALECT, SpannerPostgreSQLDialect.class.getName() )
+				.applySetting( AvailableSettings.ENCRYPTION_NEXT_KEY, EncryptedKeyRotationTest.NEW_KEY )
+				.build() ) {
+			assertThatThrownBy( () -> new MetadataSources( registry )
+					.addAnnotatedClass( EncryptedAttributeTest.Secret.class ).buildMetadata().buildSessionFactory() )
+					.isInstanceOf( MappingException.class )
+					.hasStackTraceContaining( "Key rotation is not supported" );
+		}
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
+	void h2NeedsNoEncryptionAliases() {
 		try ( var registry = builder().applySetting( AvailableSettings.DIALECT, H2Dialect.class.getName() ).build() ) {
 			final var plain = new MetadataSources( registry ).addAnnotatedClass( Unencrypted.class ).buildMetadata();
 			assertThat( plain.getDatabase().getAuxiliaryDatabaseObjects() ).isEmpty();
 			final var encrypted = new MetadataSources( registry )
 					.addAnnotatedClass( EncryptedAttributeTest.Secret.class ).buildMetadata();
-			assertThat( encrypted.getDatabase().getAuxiliaryDatabaseObjects() )
-					.extracting( object -> object.getExportIdentifier() )
-					.containsExactlyInAnyOrder( "hibernate_encrypt", "hibernate_decrypt", "hibernate_hmac" );
+			assertThat( encrypted.getDatabase().getAuxiliaryDatabaseObjects() ).isEmpty();
 		}
 	}
 
@@ -227,9 +266,8 @@ class EncryptedMappingTest {
 	void mysqlBeforeLateral() {
 		final var dialect = new MySQLDialect( DatabaseVersion.make( 8, 0, 13 ) );
 		try ( var registry = builder().applySetting( AvailableSettings.DIALECT, dialect ).build() ) {
-			assertThatThrownBy( () -> new MetadataSources( registry )
-					.addAnnotatedClass( EncryptedAttributeTest.Secret.class ).buildMetadata() )
-					.isInstanceOf( MappingException.class ).hasStackTraceContaining( "is not supported" );
+			new MetadataSources( registry )
+					.addAnnotatedClass( EncryptedAttributeTest.Secret.class ).buildMetadata();
 		}
 	}
 

@@ -2,11 +2,14 @@ package org.hibernate.orm.test.mapping.encrypted;
 
 import java.util.List;
 
-import jakarta.persistence.PersistenceException;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
 
+import org.hibernate.annotations.Encrypted;
 import org.hibernate.cfg.AvailableSettings;
-import org.hibernate.dialect.OracleDialect;
-import org.hibernate.dialect.SQLServerDialect;
+import org.hibernate.exception.EncryptedValueException;
 import org.hibernate.testing.orm.junit.DialectFeatureChecks;
 import org.hibernate.testing.orm.junit.DomainModel;
 import org.hibernate.testing.orm.junit.Jira;
@@ -15,38 +18,31 @@ import org.hibernate.testing.orm.junit.ServiceRegistry;
 import org.hibernate.testing.orm.junit.SessionFactory;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
 import org.hibernate.testing.orm.junit.Setting;
-import org.hibernate.testing.orm.junit.SkipForDialect;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /// Check the stored format independently with the JDK and reject modified ciphertext.
-@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsEncryption.class)
+@RequiresDialectFeature(feature = DialectFeatureChecks.PreservesTrailingZeroBytes.class)
 @ServiceRegistry(settings = @Setting(name = AvailableSettings.ENCRYPTION_KEY, value = EncryptedAttributeTest.KEY))
-@DomainModel(annotatedClasses = EncryptedAttributeTest.Secret.class)
+@DomainModel(annotatedClasses = { EncryptedAttributeTest.Secret.class, EncryptedAuthenticationTest.LargeSecret.class })
 @SessionFactory
 class EncryptedAuthenticationTest {
 	private static final String TEXT = "role=user;name=alice";
 	private static final byte[] DATA = { 0, 1, -1, 0, 42, 0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 };
 
-	@BeforeAll
-	void prepareEncryption(SessionFactoryScope scope) {
-		EncryptionTestSupport.prepare( scope );
-	}
-
 	@AfterEach
 	void clean(SessionFactoryScope scope) {
-		scope.inTransaction( session -> session.createMutationQuery( "delete from Secret" ).executeUpdate() );
+		scope.dropData();
 	}
 
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
-	@SkipForDialect(dialectClass = SQLServerDialect.class, matchSubTypes = true,
-			reason = "ENCRYPTBYPASSPHRASE uses its own format")
 	void independentlyDecryptable(SessionFactoryScope scope) throws Exception {
 		scope.inTransaction( session -> session.persist( new EncryptedAttributeTest.Secret( 1, TEXT, DATA ) ) );
 		assertThat( EncryptionTestSupport.decryptAuthenticated(
@@ -63,11 +59,6 @@ class EncryptedAuthenticationTest {
 
 	@Test
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
-	@SkipForDialect(
-			dialectClass = SQLServerDialect.class,
-			matchSubTypes = true,
-			reason = "ENCRYPTBYPASSPHRASE uses its own format"
-	)
 	void readsCiphertextProducedByJdk(SessionFactoryScope scope) throws Exception {
 		final var text = "Español 日本語 🔐";
 		final var encryptedText = EncryptionTestSupport.encryptAuthenticated(
@@ -77,7 +68,7 @@ class EncryptedAuthenticationTest {
 		final var encryptedData = EncryptionTestSupport.encryptAuthenticated( "Secret.données", DATA );
 		scope.inTransaction( session -> session.doWork( connection -> {
 			try ( var statement = connection.prepareStatement(
-					"insert into encrypted_secret (id, secret_text, secret_data) values (1, ?, ?)"
+					"insert into encrypted_secret (id, version, secret_text, secret_data) values (1, 0, ?, ?)"
 			) ) {
 				statement.setBytes( 1, encryptedText );
 				statement.setBytes( 2, encryptedData );
@@ -91,22 +82,37 @@ class EncryptedAuthenticationTest {
 		} );
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(ints = { 8192, 65536 })
 	@Jira("https://hibernate.atlassian.net/browse/HHH-21358")
-	@SkipForDialect(
-			dialectClass = OracleDialect.class,
-			matchSubTypes = true,
-			reason = "OracleEncryptedAttributeTest covers the RAW size limit"
-	)
-	void authenticatesLongCiphertext(SessionFactoryScope scope) throws Exception {
-		// At maximum size the HMAC inner pad and the versioned ciphertext
-		// together exceed SQL Server's limit of 8000 bytes for varbinary(n).
-		final var data = new byte[7911];
-		scope.inTransaction( session -> session.persist( new EncryptedAttributeTest.Secret( 1, TEXT, data ) ) );
-		scope.inTransaction( session -> assertThat( session.find( EncryptedAttributeTest.Secret.class, 1 ).data )
-				.isEqualTo( data ) );
-		EncryptionTestSupport.verifyMac( "encrypted_secret.secret_text", stored( scope, "secret_text" ) );
-		EncryptionTestSupport.verifyMac( "Secret.données", stored( scope, "secret_data" ) );
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsKeyRotation.class)
+	void authenticatesLongCiphertext(int length, SessionFactoryScope scope) throws Exception {
+		final var secret = new LargeSecret();
+		secret.id = 1;
+		secret.data = new byte[length];
+		scope.inTransaction( session -> session.persist( secret ) );
+		scope.inTransaction( session -> assertThat( session.find( LargeSecret.class, 1 ).data ).isEqualTo( secret.data ) );
+		EncryptionTestSupport.verifyMac( "large_secret.data", storedLargeValue( scope ) );
+		try ( var factory = EncryptedKeyRotationTest.factory( EncryptedKeyRotationTest.rotation(), LargeSecret.class ) ) {
+			factory.getSchemaManager().executeKeyRotation().toCompletableFuture().join();
+			assertThat( storedLargeValue( scope ) ).startsWith( 1, 2 );
+			factory.inTransaction( session ->
+					assertThat( session.find( LargeSecret.class, 1 ).data ).isEqualTo( secret.data ) );
+		}
+	}
+
+	private static byte[] storedLargeValue(SessionFactoryScope scope) {
+		return scope.fromSession( session -> session.createNativeQuery(
+				"select data from large_secret",
+				byte[].class
+		).getSingleResult() );
+	}
+
+	@Entity(name = "LargeSecret")
+	@Table(name = "large_secret")
+	static class LargeSecret {
+		@Id int id;
+		@Encrypted @Column(length = 65536) byte[] data;
 	}
 
 	@Test
@@ -149,11 +155,12 @@ class EncryptedAuthenticationTest {
 	}
 
 	private static void assertReadFails(SessionFactoryScope scope) {
-		// On PostgreSQL find() can return null when the transaction is marked for rollback.
 		assertThatThrownBy( () -> scope.inTransaction( session -> session.createSelectionQuery(
 				"from Secret",
 				EncryptedAttributeTest.Secret.class
-		).getSingleResult() ) ).isInstanceOf( PersistenceException.class );
+		).getSingleResult() ) )
+				.isInstanceOf( EncryptedValueException.class )
+				.hasMessage( "Invalid encrypted value" );
 	}
 
 	private static byte[] stored(SessionFactoryScope scope, String column) {

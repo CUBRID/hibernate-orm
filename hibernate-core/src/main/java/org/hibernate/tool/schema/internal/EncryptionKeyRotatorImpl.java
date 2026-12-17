@@ -58,10 +58,6 @@ final class EncryptionKeyRotatorImpl implements EncryptionKeyRotator {
 		final var tenantId = identifier instanceof String text && !type.isInstance( text )
 				? type.fromString( text )
 				: identifier;
-		final var resolver = tenancy.getTenantIdentifierResolver();
-		if ( tenantId != null && resolver != null && resolver.isRoot( tenantId ) ) {
-			throw new SchemaManagementException( "A root tenant cannot re-encrypt tenant-specific encrypted columns" );
-		}
 		final var setup = tenantId == null ? null
 				: tenantSetup( metadata, settings, tenancy, type.toString( tenantId ) );
 		final var rotation = new EncryptionKeyRotation(
@@ -83,10 +79,6 @@ final class EncryptionKeyRotatorImpl implements EncryptionKeyRotator {
 		);
 		try ( var isolator = tool.getDdlTransactionIsolator( jdbc ) ) {
 			final var connection = isolator.getIsolatedConnection();
-			final var check = metadata.getDatabase().getDialect().getEncryptionSupport().getConnectionCheck();
-			if ( check != null && rotation.usesDatabaseEncryption() ) {
-				check.execute( connection );
-			}
 			final var mapper = tenancy.getTenantSchemaMapper();
 			if ( tenantId != null && mapper != null && !handlesSchema( jdbc ) ) {
 				final var initial = connection.getSchema();

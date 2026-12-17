@@ -13,7 +13,6 @@ import org.hibernate.LockOptions;
 import org.hibernate.Locking;
 import org.hibernate.SPI;
 import org.hibernate.Timeouts;
-import org.hibernate.sql.ast.internal.encryption.EncryptionTransformer;
 import org.hibernate.sql.ast.internal.TransformedColumnsQuery;
 import org.hibernate.sql.ast.spi.query.SqlAstTreeHelper;
 import org.hibernate.sql.spi.StringBuilderDialectSqlAppender;
@@ -44,6 +43,7 @@ import org.hibernate.metamodel.mapping.ColumnValueTransformer.Index;
 import org.hibernate.metamodel.mapping.SelectableMapping;
 import org.hibernate.metamodel.mapping.EntityVersionMapping;
 import org.hibernate.metamodel.mapping.EmbeddableValuedModelPart;
+import org.hibernate.metamodel.mapping.JdbcMapping;
 import org.hibernate.metamodel.mapping.JdbcMappingContainer;
 import org.hibernate.metamodel.mapping.MappingModelExpressible;
 import org.hibernate.metamodel.mapping.SqlTypedMapping;
@@ -228,6 +228,7 @@ import org.hibernate.type.descriptor.converter.spi.BasicValueConverter;
 import org.hibernate.type.descriptor.java.JavaType;
 import org.hibernate.type.descriptor.jdbc.JdbcLiteralFormatter;
 import org.hibernate.type.descriptor.jdbc.JdbcType;
+import org.hibernate.type.descriptor.jdbc.internal.TemporalPreservationGuard;
 
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -5874,8 +5875,9 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 	@Override
 	public final void visitSortSpecification(SortSpecification sortSpecification) {
 		final var sortExpression = sortSpecification.getSortExpression();
-		if ( jvmEncrypted( sortExpression ) ) {
-			throw new SemanticException( "Cannot order by a JVM-encrypted attribute" );
+		final var transformer = jdbcTransformer( sortExpression );
+		if ( transformer != null ) {
+			throw new SemanticException( "Cannot order by " + transformer.getValueDescription() );
 		}
 		final var nullPrecedence = sortSpecification.getNullPrecedence();
 		final var sortOrder = sortSpecification.getSortOrder();
@@ -7389,17 +7391,20 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 		}
 	}
 
-	private static boolean jvmEncrypted(Expression expression) {
+	private static @Nullable ColumnValueTransformer.Jdbc jdbcTransformer(Expression expression) {
 		final var column = expression.getColumnReference();
-		return column != null && column.getValueTransformer() instanceof EncryptionTransformer encryption
-				&& encryption.jvm() != null;
+		return column != null && column.getValueTransformer() instanceof ColumnValueTransformer.Jdbc transformer
+				? transformer
+				: null;
 	}
 
 	private void renderProjectedExpression(Expression expression) {
-		if ( jvmEncrypted( expression ) ) {
+		final var transformer = jdbcTransformer( expression );
+		if ( transformer != null ) {
 			if ( !(getCurrentQueryPart() instanceof QuerySpec query) || !query.isRoot()
 					|| query.getSelectClause().isDistinct() || !(getStatement() instanceof SelectStatement) ) {
-				throw new SemanticException( "A JVM-encrypted attribute requires a direct, non-distinct projection" );
+				throw new SemanticException( "A direct, non-distinct projection is required for "
+						+ transformer.getValueDescription() );
 			}
 			expression.getColumnReference().withoutValueTransformer().accept( this );
 		}
@@ -7518,6 +7523,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 			}
 		}
 		else {
+			checkTemporalLiteral( literal.getJdbcMapping(), literal.getLiteralValue() );
 			literalFormatter.appendJdbcLiteral(
 					this,
 					literal.getLiteralValue(),
@@ -7525,6 +7531,17 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 					getWrapperOptions()
 			);
 		}
+	}
+
+	/// With temporal preservation enabled, a Java Time value is checked
+	/// before it is rendered as a literal, whichever formatter renders it.
+	private void checkTemporalLiteral(JdbcMapping jdbcMapping, Object literalValue) {
+		TemporalPreservationGuard.checkLiteral(
+				literalValue,
+				jdbcMapping.getJdbcJavaType(),
+				jdbcMapping.getJdbcType(),
+				getWrapperOptions()
+		);
 	}
 
 
@@ -10446,6 +10463,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 				throw new IllegalArgumentException( "Can't render parameter as literal, no literal formatter found" );
 			}
 			else {
+				checkTemporalLiteral( jdbcMapping, literalValue );
 				literalFormatter.appendJdbcLiteral( this, literalValue, dialect, getWrapperOptions() );
 			}
 		}
@@ -11327,7 +11345,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 			}
 			return;
 		}
-		if ( jvmEncrypted( expression ) ) {
+		if ( jdbcTransformer( expression ) != null ) {
 			expression.getColumnReference().withoutValueTransformer().accept( this );
 		}
 		else {
@@ -11416,7 +11434,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 	private @Nullable ColumnReference indexedColumn(Expression expression) {
 		final var column = expression.getColumnReference();
 		return column != null && index( column ) != null
-				// A column projected by a derived table is compared after decryption
+				// A column projected by a derived table is compared after transformation
 				&& ( transformedColumnsQuery == null || transformedColumnsQuery.resolveColumn( column ) == null )
 						? column
 						: null;

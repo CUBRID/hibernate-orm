@@ -15,7 +15,6 @@ import org.hibernate.testing.orm.junit.SessionFactory;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
 import org.hibernate.testing.orm.junit.Setting;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -27,11 +26,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @DomainModel(annotatedClasses = EncryptedAttributeTest.Secret.class)
 @SessionFactory
 class OracleEncryptedAttributeTest {
-	@BeforeAll
-	void prepareEncryption(SessionFactoryScope scope) {
-		EncryptionTestSupport.prepare( scope );
-	}
-
 	@AfterEach
 	void clean(SessionFactoryScope scope) {
 		scope.inTransaction( session -> session.createMutationQuery( "delete from Secret" ).executeUpdate() );
@@ -61,7 +55,7 @@ class OracleEncryptedAttributeTest {
 				}
 			} ) );
 			// Independently verify the algorithm, all 32 key bytes, UTF-8 conversion,
-			// padding, the random prefix, and the MAC with the JDK's implementation.
+			// padding, the IV, and the MAC with the JDK's implementation.
 			assertThat( EncryptionTestSupport.decryptAuthenticated( "encrypted_secret.secret_text", ciphertext[0] ) )
 					.isEqualTo( text.getBytes( StandardCharsets.UTF_8 ) );
 			assertThat( EncryptionTestSupport.decryptAuthenticated( "Secret.données", ciphertext[1] ) )
@@ -71,15 +65,10 @@ class OracleEncryptedAttributeTest {
 
 	@Test
 	void maximumRawValue(SessionFactoryScope scope) {
-		final int capacity = scope.getSessionFactory().getJdbcServices().getDialect()
-				.getTypeSizingProfile().maxVarbinaryLength();
-		// allowing for the two header bytes, the random prefix, the MAC, and
-		// at least one byte of padding
-		final int maximumPlaintext = ( capacity - 2 ) / 16 * 16 - 49;
-		final byte[] data = new byte[maximumPlaintext];
+		// The largest padded ciphertext fitting in RAW(2000) occupies 1986 bytes.
+		final var data = new byte[1935];
 		Arrays.fill( data, (byte) 0xff );
-		// Exercise the byte limit with multibyte text too.
-		final String text = "界".repeat( maximumPlaintext / 3 ) + "a".repeat( maximumPlaintext % 3 );
+		final var text = "🔐".repeat( 483 );
 		scope.inTransaction( session -> session.persist( new EncryptedAttributeTest.Secret( 1, text, data ) ) );
 		scope.inTransaction( session -> {
 			final var secret = session.find( EncryptedAttributeTest.Secret.class, 1 );
@@ -88,10 +77,10 @@ class OracleEncryptedAttributeTest {
 		} );
 		// Values exceeding RAW capacity must fail, never silently truncate.
 		assertThatThrownBy( () -> scope.inTransaction( session -> session.persist(
-				new EncryptedAttributeTest.Secret( 2, null, new byte[maximumPlaintext + 1] ) ) ) )
+				new EncryptedAttributeTest.Secret( 2, null, new byte[data.length + 1] ) ) ) )
 				.isInstanceOf( PersistenceException.class );
 		assertThatThrownBy( () -> scope.inTransaction( session -> session.persist(
-				new EncryptedAttributeTest.Secret( 3, text + "a", null ) ) ) )
+				new EncryptedAttributeTest.Secret( 3, text + "🔐", null ) ) ) )
 				.isInstanceOf( PersistenceException.class );
 	}
 
