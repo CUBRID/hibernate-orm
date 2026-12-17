@@ -3447,8 +3447,15 @@ public abstract class AbstractEntityPersister
 			@Nullable SqlAliasBase explicitSqlAliasBase,
 			@Nullable Supplier<Consumer<Predicate>> additionalPredicateCollector,
 			@Nonnull SqlAstCreationState creationState) {
-		return createTableGroup( canUseInnerJoins, navigablePath, explicitSourceAlias, explicitSqlAliasBase,
-				additionalPredicateCollector, false, creationState );
+		return createTableGroup(
+				canUseInnerJoins,
+				navigablePath,
+				explicitSourceAlias,
+				explicitSqlAliasBase,
+				additionalPredicateCollector,
+				false,
+				creationState
+		);
 	}
 
 	@Nonnull
@@ -3464,8 +3471,15 @@ public abstract class AbstractEntityPersister
 				joinType != SqlAstJoinType.RIGHT && joinType != SqlAstJoinType.FULL
 						// over all changesets, such a join has no restriction
 						&& !creationState.getLoadQueryInfluencers().isAllRevisions();
-		return createTableGroup( canUseInnerJoins, navigablePath, explicitSourceAlias, null,
-				() -> predicateConsumer, canBeLateral, creationState );
+		return createTableGroup(
+				canUseInnerJoins,
+				navigablePath,
+				explicitSourceAlias,
+				null,
+				() -> predicateConsumer,
+				canBeLateral,
+				creationState
+		);
 	}
 
 	@Nonnull
@@ -3509,8 +3523,13 @@ public abstract class AbstractEntityPersister
 				this,
 				explicitSourceAlias,
 				canBeLateral && auxiliaryMapping != null
-						? auxiliaryMapping.createJoinedTableReference( rootTableReference,
-								getTableName(), this, navigablePath, loadQueryInfluencers )
+						? auxiliaryMapping.createJoinedTableReference(
+								rootTableReference,
+								getTableName(),
+								this,
+								navigablePath,
+								loadQueryInfluencers
+						)
 						: rootTableReference,
 				true,
 				sqlAliasBase,

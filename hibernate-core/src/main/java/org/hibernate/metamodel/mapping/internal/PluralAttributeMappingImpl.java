@@ -1520,8 +1520,11 @@ public class PluralAttributeMappingImpl
 		if ( predicateConsumer != null ) {
 			final var keyPredicate = getKeyDescriptor()
 					.generateJoinPredicate( lhs, tableGroup, creationState );
-			restrictionsOn( tableGroup.resolveTableReference( getKeyDescriptor().getKeyTable() ),
-					tableGroup, predicateConsumer::accept ).applyPredicate( keyPredicate );
+			restrictionsOn(
+					tableGroup.resolveTableReference( getKeyDescriptor().getKeyTable() ),
+					tableGroup,
+					predicateConsumer::accept
+			).applyPredicate( keyPredicate );
 		}
 
 		return tableGroup;
@@ -1702,8 +1705,13 @@ public class PluralAttributeMappingImpl
 				fetched,
 				sourceAlias,
 				canBeLateral && auxiliaryMapping != null
-						? auxiliaryMapping.createJoinedTableReference( collectionTableReference, tableName,
-								this, navigablePath, creationState.getLoadQueryInfluencers() )
+						? auxiliaryMapping.createJoinedTableReference(
+								collectionTableReference,
+								tableName,
+								this,
+								navigablePath,
+								creationState.getLoadQueryInfluencers()
+						)
 						: collectionTableReference,
 				true,
 				sqlAliasBase,
@@ -1766,10 +1774,27 @@ public class PluralAttributeMappingImpl
 			boolean canBeLateral,
 			SqlAstCreationState creationState) {
 		return part instanceof AbstractEntityCollectionPart entityPart
-				? entityPart.createTableGroupJoin( navigablePath, lhs, null, sqlAliasBase,
-						joinType, fetched, false, canBeLateral, creationState )
-				: part.createTableGroupJoin( navigablePath, lhs, null, sqlAliasBase,
-						joinType, fetched, false, creationState );
+				? entityPart.createTableGroupJoin(
+						navigablePath,
+						lhs,
+						null,
+						sqlAliasBase,
+						joinType,
+						fetched,
+						false,
+						canBeLateral,
+						creationState
+				)
+				: part.createTableGroupJoin(
+						navigablePath,
+						lhs,
+						null,
+						sqlAliasBase,
+						joinType,
+						fetched,
+						false,
+						creationState
+				);
 	}
 
 	private NamedTableReference collectionTableReference(SqlAstCreationState creationState, String tableName, String alias) {
