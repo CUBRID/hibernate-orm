@@ -1,0 +1,29 @@
+name: CUBRID CI schedule for Hibernate 6.6
+
+# GitHub runs scheduled workflows only from the default branch, so this one starts the daily
+# CUBRID CI of the 6.6 branch, the way Nightly Dispatch starts Hibernate's nightly builds.
+
+on:
+  schedule:
+    # together with the CUBRID CI of main, so that both usually test the same development build
+    - cron: '30 18 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  BRANCH: 6.6.59-cubrid
+
+jobs:
+  dispatch:
+    name: Start the daily run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Start CUBRID CI on ${{ env.BRANCH }}
+        run: gh workflow run cubrid-ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f daily=true
+        env:
+          GH_TOKEN: ${{ github.token }}
