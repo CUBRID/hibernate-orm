@@ -18,6 +18,7 @@
 		<hibernate.version>6.6.12.Final</hibernate.version>
 		<commons.dbcp2.version>2.13.0</commons.dbcp2.version>
 		<junit.jupiter.version>5.12.1</junit.jupiter.version>
+		<cubrid-jdbc.version>11.3.2.0053</cubrid-jdbc.version>
 	</properties>
 
 	<dependencyManagement>
@@ -51,7 +52,7 @@
 		<dependency>
 			<groupId>org.cubrid</groupId>
 			<artifactId>cubrid-jdbc</artifactId>
-			<version>11.3.2.0053</version>
+			<version>${cubrid-jdbc.version}</version>
 			<scope>runtime</scope>
 		</dependency>
 		<!-- All that CUBRID adds to an eGovFrame application besides its driver -->

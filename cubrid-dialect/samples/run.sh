@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run the sample applications against the CUBRID on localhost, in the ways a user may set them up.
 # The dialect must be in the local Maven repository: ./gradlew -p cubrid-dialect publishToMavenLocal
+# CUBRID_JDBC_VERSION, when set, takes the place of the released driver of the poms; that version
+# must be in the local Maven repository as well.
 # The outcome goes to $GITHUB_STEP_SUMMARY when that is set.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -14,7 +16,8 @@ run() {
     local title=$1 sample=$2
     shift 2
     echo "::group::$title"
-    mvn -B -ntp -f "$sample/pom.xml" clean test "$@" 2>&1 | tee "$log"
+    mvn -B -ntp -f "$sample/pom.xml" clean test ${CUBRID_JDBC_VERSION:+"-Dcubrid-jdbc.version=$CUBRID_JDBC_VERSION"} "$@" 2>&1 \
+        | tee "$log"
     local status=${PIPESTATUS[0]}
     echo "::endgroup::"
     # the last of these lines is the total

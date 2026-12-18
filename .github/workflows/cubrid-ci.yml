@@ -157,7 +157,7 @@ jobs:
           - { cubrid-version: "11.2", image: "docker.io/cubrid/cubrid:11.2" }
           - { cubrid-version: "11.3", image: "docker.io/cubrid/cubrid:11.3" }
           - { cubrid-version: "11.4", image: "docker.io/cubrid/cubrid:11.4" }
-          - { cubrid-version: "Nightly", image: "ghcr.io/srltas/cubrid-nightly:latest" }
+          - { cubrid-version: "Nightly", image: "ghcr.io/srltas/cubrid-nightly:latest", bundled-driver: true }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -169,6 +169,20 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+      - name: Take the JDBC driver from the image
+        if: matrix.bundled-driver
+        # Since CUBRID/cubrid#8884 the development build refuses drivers older than PROTOCOL_V13,
+        # the released one among them, so the samples use the driver shipped inside it, like the tests.
+        run: |
+          set -euo pipefail
+          jar=$(docker exec cubrid sh -lc 'readlink -f "$CUBRID"/jdbc/cubrid_jdbc.jar')
+          version=${jar##*/cubrid-jdbc-}
+          version=${version%.jar}
+          docker cp "cubrid:$jar" "$RUNNER_TEMP/cubrid-jdbc.jar"
+          mvn -B -ntp install:install-file -Dfile="$RUNNER_TEMP/cubrid-jdbc.jar" \
+            -DgroupId=org.cubrid -DartifactId=cubrid-jdbc -Dversion="$version" -Dpackaging=jar
+          echo "CUBRID_JDBC_VERSION=$version" >> "$GITHUB_ENV"
+          echo "driver $version"
       - name: Build the dialect jar
         run: ./gradlew -I "$PWD/gradle/init.gradle" -p cubrid-dialect build publishToMavenLocal
         env:
