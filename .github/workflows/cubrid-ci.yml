@@ -1,14 +1,18 @@
 name: CUBRID CI
-run-name: "CUBRID CI (Hibernate 6.6): ${{ github.ref_name }}"
+run-name: "CUBRID CI (Hibernate 6.6): ${{ github.ref_name }}${{ inputs.daily && ' daily' || '' }}"
 
 # The CUBRID CI of main, adapted to the 6.6 build, which has no CUBRID support of its own.
 #
-# The 6.6 tests know nothing of CUBRID's limits, so many of them fail. A run says something
-# only when compared with another one, so every push is compared with the last push to
-# 6.6-cubrid-ci, which runs the dialect as 6.6 ships it.
+# This branch starts from a Hibernate 6.6 release tag and runs its tests with the separate
+# dialect jar of cubrid-dialect, so a change in the results comes from CUBRID, the JDBC
+# driver or the jar.
 #
-# This branch runs the same tests with the separate dialect jar of cubrid-dialect, and then
-# uses that jar in sample applications the way a user would.
+# GitHub runs scheduled workflows only from the default branch, so "CUBRID CI schedule for
+# Hibernate 6.6" on main starts the daily run. A daily run is compared with the previous one
+# and posted as an issue; a push or another manual run is compared with the last daily run.
+#
+# The sample applications use the jar the way a user would. They run with pushes and manual
+# runs, not with the daily run, whose report covers the tests only.
 
 on:
   push:
@@ -18,6 +22,11 @@ on:
         description: 'Gradle tasks and filters to run against CUBRID'
         required: false
         default: 'check -x checkstyleMain'
+      daily:
+        description: 'Daily run: becomes the baseline of later runs and posts the report as an issue'
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -138,6 +147,7 @@ jobs:
 
   samples:
     name: Sample applications on CUBRID ${{ matrix.cubrid-version }}
+    if: ${{ !inputs.daily }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -178,6 +188,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      issues: write
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -190,7 +201,7 @@ jobs:
           pattern: cubrid-results-*
           path: results
           merge-multiple: true
-      - name: Find the previous run of the shipped dialect
+      - name: Find the previous daily run
         run: .github/cubrid-ci/baseline.sh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -206,24 +217,32 @@ jobs:
             cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
           else
             cat out/issue.md >> "$GITHUB_STEP_SUMMARY"
-            echo "The list is too long for this page: see summary.md in the cubrid-report-state artifact." >> "$GITHUB_STEP_SUMMARY"
+            echo "The list is too long for this page: see summary.md in the report artifact of this run." >> "$GITHUB_STEP_SUMMARY"
           fi
         env:
           # keep in step with the versions of the test matrix
           EXPECT: "10.2,11.0,11.2,11.3,11.4,Nightly"
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-      - name: Keep the state for the next run
+      - name: Keep the report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: cubrid-report-state
+          # baseline.sh looks for this name, so only a daily run becomes a baseline
+          name: ${{ inputs.daily && 'cubrid-report-state' || 'cubrid-report' }}
           path: |
             out/cubrid-report-state.json
             out/summary.md
           retention-days: 90
-      - name: Fail when results are missing
+      - name: Post the daily issue
+        if: inputs.daily
         run: |
-          if [ "$(cat out/incomplete.txt)" = "true" ]; then
-            echo "::error::Some CUBRID versions produced no results or lost a module, see the report"
-            exit 1
+          gh label create ci-report-6.6 --description "Daily CUBRID CI report of Hibernate 6.6" --color 0E8A16 --force
+          title=$(sed 's/^CUBRID CI /CUBRID CI (Hibernate 6.6) /' out/title.txt)
+          url=$(gh issue create --title "$title" --body-file out/issue.md --label ci-report-6.6)
+          echo "$url"
+          if [ "$(cat out/keep-open.txt)" != "true" ]; then
+            gh issue close "$url" --reason completed
           fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

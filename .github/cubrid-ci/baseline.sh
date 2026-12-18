@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Find the state left by the previous pushed run of 6.6-cubrid-ci and the commits tested since then.
+# Find the state left by the previous daily run of this branch and the commits tested since then.
 # Writes baseline/cubrid-report-state.json (only when such a run exists) and compare.json.
-# Needs GH_TOKEN, GITHUB_REPOSITORY, GITHUB_RUN_ID and RESULTS_DIR (this run's summaries).
+# Only a daily run keeps its state as cubrid-report-state, so other runs are never a baseline.
+# Needs GH_TOKEN, GITHUB_REPOSITORY, GITHUB_REF_NAME, GITHUB_RUN_ID and RESULTS_DIR (this run's summaries).
 set -uo pipefail
 
 mkdir -p baseline
 echo '{}' > compare.json
 
-for id in $(gh run list -R "$GITHUB_REPOSITORY" --workflow cubrid-ci.yml --branch 6.6-cubrid-ci --event push \
-        --status completed --limit 10 --json databaseId -q ".[].databaseId | select(. != $GITHUB_RUN_ID)"); do
+for id in $(gh run list -R "$GITHUB_REPOSITORY" --workflow cubrid-ci.yml --branch "$GITHUB_REF_NAME" \
+        --event workflow_dispatch --status completed --limit 20 --json databaseId \
+        -q ".[].databaseId | select(. != $GITHUB_RUN_ID)"); do
     if gh run download "$id" -R "$GITHUB_REPOSITORY" -n cubrid-report-state -D baseline 2>/dev/null; then
         echo "baseline: run $id"
         break
