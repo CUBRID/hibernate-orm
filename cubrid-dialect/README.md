@@ -17,6 +17,8 @@ CUBRID가 Hibernate main(8.1)에 넣은 수정이 하나도 없습니다. 이 ja
 | 커밋 내용 | 파일 |
 |---|---|
 | Maven Central 미러. 2026-12-16에 Maven Central이 GitHub 러너에 429(요청 과다)를 돌려줘 빌드가 멈춘 일이 있어서, 6.6.59의 미러 설정과 업스트림이 2026-12-15, 2026-12-16에 6.6 브랜치에 넣은 수정 2건을 가져왔습니다 | `gradle/init.gradle`, `settings.gradle`, `gradle/java-module.gradle`, `tooling/hibernate-gradle-plugin/` |
+| 빌드 캐시 서버. 6.6.12가 쓰는 `ge.hibernate.org`는 지금 hibernate.org 홈페이지로 넘어가서, 빌드가 캐시 대신 HTML을 받아 실패합니다. 업스트림이 새 서버(`develocity.commonhaus.dev`)로 바꾼 커밋을 가져왔습니다 | `gradle/gradle-develocity.gradle`, `README.adoc` |
+| 컨테이너 도구. 6.6.12의 `docker_db.sh`는 podman이 있으면 podman을 먼저 씁니다. GitHub 러너에는 둘 다 있어서 CI의 `docker` 명령이 컨테이너를 찾지 못하므로, 업스트림이 docker를 먼저 쓰도록 바꾼 커밋을 가져왔습니다 | `docker_db.sh` |
 | CUBRID DB 프로필, 컨테이너, 드라이버 | `gradle/databases.gradle`, `docker_db.sh`, `settings.gradle`, `gradle/java-module.gradle` |
 | 테스트용 연결 풀: 테스트가 기본 시간대를 바꾸면 연결을 새로 엽니다. 그대로 두면 이전 시간대로 연 연결 때문에 날짜, 시간 테스트가 무더기로 실패합니다 | `hibernate-testing/.../SharedDriverManagerConnectionProviderImpl.java` |
 | jar와 샘플 앱 | `cubrid-dialect/` |
@@ -180,7 +182,8 @@ gh workflow run cubrid-ci.yml -R CUBRID/hibernate-orm --ref 6.6.12-cubrid \
   `cubrid-jdbc.version`을 함께 바꿉니다.
 - 매일 실행의 시각과 대상 브랜치: main의 `.github/workflows/cubrid-ci-6.6.yml`(cron과 `BRANCH`)입니다.
 - Hibernate 기준 버전을 바꿀 때(예: eGovFrame 5.1 정식이 6.6.58로 나올 때): 새 태그에서 브랜치를 만들어 이
-  브랜치의 커밋을 옮기고, main의 `BRANCH`를 바꿉니다.
+  브랜치의 커밋을 옮기고, main의 `BRANCH`를 바꿉니다. 위 표의 첫 세 줄(미러, 빌드 캐시 서버, 컨테이너 도구)은
+  6.6.12에 없어서 뒤 버전에서 가져온 것이므로, 새 태그에 이미 들어 있는 것은 옮기지 않습니다.
 
 ## 출처와 라이선스
 
