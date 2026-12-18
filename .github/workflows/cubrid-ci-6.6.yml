@@ -12,7 +12,7 @@ on:
 permissions: {}
 
 env:
-  BRANCH: 6.6.59-cubrid
+  BRANCH: 6.6.12-cubrid
 
 jobs:
   dispatch:
