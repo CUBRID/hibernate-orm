@@ -1473,7 +1473,9 @@ public class StatelessSessionImpl
 			throw new SessionException( "proxies cannot be fetched by a stateless session" );
 		}
 		// unless we are still in the process of handling a top-level load
-		return get( entityName, id );
+		final var result = get( entityName, id );
+		final var lazyInitializer = extractLazyInitializer( result );
+		return lazyInitializer != null ? lazyInitializer.getImplementation() : result;
 	}
 
 	@Override

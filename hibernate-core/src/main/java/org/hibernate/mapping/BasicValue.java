@@ -93,6 +93,7 @@ import static org.hibernate.internal.util.collections.CollectionHelper.isEmpty;
 import static org.hibernate.internal.util.collections.CollectionHelper.isNotEmpty;
 import static org.hibernate.mapping.MappingHelper.classForName;
 import static org.hibernate.mapping.MappingHelper.injectParameters;
+import static org.hibernate.type.internal.JavaSerializationHelper.findSerializedType;
 
 /**
  * @author Steve Ebersole
@@ -407,6 +408,9 @@ public class BasicValue extends SimpleValue
 						getMetadataCollector().getDatabase(),
 						this
 				);
+				if ( findSerializedType( resolution, aggregateColumn != null ) != null ) {
+					getMetadataCollector().registerSerializedValue( this );
+				}
 				return resolution;
 			}
 		}

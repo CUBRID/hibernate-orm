@@ -7,7 +7,6 @@ import jakarta.persistence.sql.EntityMapping;
 import jakarta.persistence.sql.FieldMapping;
 import jakarta.persistence.sql.MemberMapping;
 import org.hibernate.LockMode;
-import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.internal.util.StringHelper;
 import org.hibernate.metamodel.mapping.AttributeMapping;
 import org.hibernate.metamodel.mapping.EmbeddableValuedModelPart;
@@ -45,19 +44,25 @@ import static org.hibernate.internal.util.collections.CollectionHelper.arrayList
 public class EntityBuilder<T> extends AbstractMappingElementBuilder<T> implements ResultBuilderEntityValued {
 	private final EntityPersister entityDescriptor;
 	private final NavigablePath rootPath;
+	private final String implicitAlias;
 	private final LockMode lockMode;
 	// null when the mapping has no field for the identifier, which is then read from its default column
 	private final @Nullable FetchBuilder identifierFetchBuilder;
 	private final FetchBuilderBasicValued discriminatorFetchBuilder;
 	private final Map<AttributeMapping,FetchBuilder> attributeFetchBuilders = new HashMap<>();
 
-	public EntityBuilder(EntityMapping<T> entityMapping, SessionFactoryImplementor sessionFactory) {
-		super( entityMapping.getAlias(), entityMapping.getJavaType(), sessionFactory );
+	public EntityBuilder(
+			EntityMapping<T> entityMapping,
+			MappingBuildContext context) {
+		super( entityMapping.getAlias(), entityMapping.getJavaType(), context.getSessionFactory() );
 
 		entityDescriptor =
-				sessionFactory.getMappingMetamodel()
+				context.getSessionFactory().getMappingMetamodel()
 						.getEntityDescriptor( entityMapping.entityClass() );
-		rootPath = new NavigablePath( entityDescriptor.getRootPathName() );
+		// Each entity mapping needs its own root path and alias, otherwise multiple mappings for the
+		// same entity class in one result set would share initializers, selections and lock modes.
+		implicitAlias = entityDescriptor.getSqlAliasStem() + "_r" + context.nextIndex();
+		rootPath = new NavigablePath( entityDescriptor.getRootPathName(), implicitAlias );
 		lockMode = LockMode.fromJpaLockMode( entityMapping.lockMode() );
 
 		if ( StringHelper.isBlank( entityMapping.discriminatorColumn() ) ) {
@@ -385,7 +390,7 @@ public class EntityBuilder<T> extends AbstractMappingElementBuilder<T> implement
 			JdbcValuesMetadata jdbcResultsMetadata,
 			int resultPosition,
 			DomainResultCreationState creationState) {
-		final String resultAlias = applyTableGroup( resultPosition, creationState );
+		final String resultAlias = applyTableGroup( creationState );
 
 		return new EntityResultImpl<>(
 				entityDescriptor,
@@ -401,8 +406,7 @@ public class EntityBuilder<T> extends AbstractMappingElementBuilder<T> implement
 		);
 	}
 
-	private String applyTableGroup(int resultPosition, DomainResultCreationState creationState) {
-		final String implicitAlias = entityDescriptor.getSqlAliasStem() + resultPosition;
+	private String applyTableGroup(DomainResultCreationState creationState) {
 		final var sqlAliasBase = creationState.getSqlAliasBaseManager().createSqlAliasBase( implicitAlias );
 
 		// we just want it added to the registry
