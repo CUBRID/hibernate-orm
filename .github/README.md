@@ -42,6 +42,15 @@ closed as soon as they are posted.
 
 To get the report by email, watch this repository with **Custom** and **Issues** selected.
 
+## Hibernate 6.6
+
+The CUBRID dialect that Hibernate 6.6 ships has none of the fixes CUBRID made on `main`. The
+branch [`6.6.59-cubrid`](https://github.com/CUBRID/hibernate-orm/tree/6.6.59-cubrid) is
+Hibernate 6.6.59 as released, with the CUBRID test setup and, in `cubrid-dialect/`, a separate
+jar that brings the dialect of `main` to 6.6. Its tests run with that jar against the same
+CUBRID versions every day at 18:30 UTC, and the report is posted as an issue labelled
+[`ci-report-6.6`](https://github.com/CUBRID/hibernate-orm/issues?q=label%3Aci-report-6.6).
+
 ## Tests that do not run
 
 When CUBRID does not support a feature, the test is excluded with a `DialectFeatureCheck`,
@@ -58,7 +67,8 @@ implementation 'org.hibernate.orm:hibernate-community-dialects'
 ```
 
 Dialect changes go upstream through [Hibernate's JIRA](https://hibernate.atlassian.net/browse/HHH)
-and pull requests. They are not kept here.
+and pull requests. They are not kept here, apart from the 6.6 jar above, which is not published
+either.
 
 ## Contact
 
