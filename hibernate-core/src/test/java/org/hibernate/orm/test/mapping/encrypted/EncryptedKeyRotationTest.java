@@ -34,6 +34,9 @@ import org.hibernate.dialect.PostgreSQLDialect;
 import org.hibernate.encryption.spi.KeyManager;
 import org.hibernate.encryption.spi.KeyRequest;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
+import org.hibernate.metamodel.mapping.transform.spi.ColumnValueTransformer;
+import org.hibernate.metamodel.mapping.transform.spi.OpaqueColumnValueTransformer;
+import org.hibernate.sql.ast.spi.query.expression.QueryLiteral;
 import org.hibernate.testing.orm.junit.RequiresDialect;
 import org.hibernate.tool.hbm2ddl.KeyRotation;
 import org.hibernate.tool.hbm2ddl.SchemaExport;
@@ -75,6 +78,7 @@ import static org.hibernate.cfg.SchemaToolingSettings.JAKARTA_HBM2DDL_DATABASE_A
 import static org.hibernate.cfg.SchemaToolingSettings.JAKARTA_HBM2DDL_SCRIPTS_ACTION;
 import static org.hibernate.cfg.SchemaToolingSettings.SCHEMA_MANAGEMENT_TOOL;
 import static org.hibernate.orm.test.mapping.encrypted.EncryptedAttributeTest.KEY;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 @RequiresDialectFeature(feature = DialectFeatureChecks.SupportsKeyRotation.class)
 @ServiceRegistry(settings = @Setting(name = ENCRYPTION_KEY, value = KEY))
@@ -327,18 +331,27 @@ class EncryptedKeyRotationTest {
 			final var metadata = new MetadataSources( registry ).addAnnotatedClass( Customer.class ).buildMetadata();
 			final var table = metadata.getEntityBinding( Customer.class.getName() ).getTable();
 			final var column = table.getColumn( Identifier.toIdentifier( "email" ) );
-			assertThat( column.getValueTransformer().getIndex() ).isNull();
+			final var transformerFactory = column.getValueTransformerFactory();
+			assertThat( transformerFactory ).isNotNull().isNotInstanceOf( ColumnValueTransformer.class );
 			try ( var factory = metadata.buildSessionFactory() ) {
-				final var customer = factory.unwrap( SessionFactoryImplementor.class )
-						.getMappingMetamodel().getEntityDescriptor( Customer.class );
-				final var email = customer.findAttributeMapping( "email" ).asBasicValuedModelPart().getValueTransformer();
-				final var data = customer.findAttributeMapping( "data" ).asBasicValuedModelPart().getValueTransformer();
-				assertThat( email.getIndex().alternate() ).isNotNull();
-				assertThat( email.getWriteIndexes() ).hasSize( 2 );
-				assertThat( data.getIndex().alternate() ).isNotNull();
-				assertThat( data.getWriteIndexes() ).hasSize( 1 );
-				assertThat( column.getValueTransformer().getIndex() ).isNull();
-				assertThat( column.getValueTransformer().getWriteIndexes() ).isEmpty();
+				final var sessionFactory = factory.unwrap( SessionFactoryImplementor.class );
+				final var customer = sessionFactory.getMappingMetamodel().getEntityDescriptor( Customer.class );
+				final var email = assertInstanceOf(
+						OpaqueColumnValueTransformer.class,
+						customer.findAttributeMapping( "email" ).asBasicValuedModelPart().getValueTransformer()
+				);
+				final var data = assertInstanceOf(
+						OpaqueColumnValueTransformer.class,
+						customer.findAttributeMapping( "data" ).asBasicValuedModelPart().getValueTransformer()
+				);
+				assertThat( column.getValueTransformer( sessionFactory ) ).isSameAs( email );
+				final var type = sessionFactory.getTypeConfiguration().getBasicTypeForJavaType( String.class );
+				final var argument = new QueryLiteral<>( "value", type );
+				assertThat( email.getEqualityComparison().values( argument ) ).hasSize( 2 );
+				assertThat( email.getAdditionalWrites() ).hasSize( 2 );
+				assertThat( data.getEqualityComparison().values( argument ) ).hasSize( 2 );
+				assertThat( data.getAdditionalWrites() ).hasSize( 1 );
+				assertThat( column.getValueTransformerFactory() ).isSameAs( transformerFactory );
 			}
 		}
 	}

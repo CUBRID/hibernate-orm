@@ -6,8 +6,12 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import org.hibernate.annotations.ColumnTransformer;
 import org.hibernate.annotations.JdbcType;
+import org.hibernate.dialect.Dialect;
 import org.hibernate.dialect.sql.ast.spi.ValuesListSupport;
+import org.hibernate.engine.jdbc.Size;
+import org.hibernate.sql.spi.SqlAppender;
 import org.hibernate.testing.orm.junit.DomainModel;
+import org.hibernate.testing.orm.junit.Jira;
 import org.hibernate.testing.orm.junit.JiraKey;
 import org.hibernate.testing.orm.junit.SessionFactory;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
@@ -16,7 +20,9 @@ import org.hibernate.type.descriptor.ValueBinder;
 import org.hibernate.type.descriptor.WrapperOptions;
 import org.hibernate.type.descriptor.java.JavaType;
 import org.hibernate.type.descriptor.jdbc.BasicBinder;
+import org.hibernate.type.descriptor.jdbc.IntegerJdbcType;
 import org.hibernate.type.descriptor.jdbc.VarcharJdbcType;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -33,7 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  */
 @JiraKey("HHH-21359")
 @SessionFactory
-@DomainModel(annotatedClasses = ParameterContextTest.ContextEntity.class)
+@DomainModel(annotatedClasses = { ParameterContextTest.ContextEntity.class, ParameterContextTest.Numbers.class })
 public class ParameterContextTest {
 
 	static final List<String> BINDINGS = new ArrayList<>();
@@ -42,6 +48,11 @@ public class ParameterContextTest {
 	void cleanup(SessionFactoryScope scope) {
 		scope.getSessionFactory().getSchemaManager().truncate();
 		BINDINGS.clear();
+	}
+
+	@AfterAll
+	void dropData(SessionFactoryScope scope) {
+		scope.dropData();
 	}
 
 	@Test
@@ -86,6 +97,25 @@ public class ParameterContextTest {
 				.setParameter( "p", "plain" )
 				.getResultList() );
 		assertEquals( List.of( "plain=OTHER" ), BINDINGS );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21501")
+	void hqlUpdateTransformedParameter(SessionFactoryScope scope) {
+		scope.inTransaction( session -> session.persist( new ContextEntity( 1, "a", "b" ) ) );
+		BINDINGS.clear();
+		try {
+			scope.inTransaction( session -> {
+				session.createMutationQuery( "update ContextEntity set transformed = :p where id = 1" )
+						.setParameter( "p", "UPPER" )
+						.executeUpdate();
+				assertEquals( List.of( "UPPER=OTHER" ), BINDINGS );
+				assertEquals( "upper", session.find( ContextEntity.class, 1 ).transformed );
+			} );
+		}
+		finally {
+			scope.dropData();
+		}
 	}
 
 	@Test
@@ -141,6 +171,71 @@ public class ParameterContextTest {
 				.setParameter( "p", "plain" )
 				.executeUpdate() );
 		assertEquals( List.of( "plain=OTHER" ), BINDINGS );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21491")
+	void jdbcWrappingAndColumnTransformation(SessionFactoryScope scope) {
+		scope.inTransaction( session -> session.persist( new Numbers() ) );
+		scope.inTransaction( session -> {
+			final var numbers = session.find( Numbers.class, 1 );
+			assertEquals( 13, numbers.plain );
+			assertEquals( 3, numbers.readOnly );
+			// The JDBC type adds ten before the write template doubles the result.
+			assertEquals( 26, numbers.doubled );
+			numbers.doubled = 4;
+		} );
+		scope.inTransaction( session -> {
+			assertEquals( 28, session.find( Numbers.class, 1 ).doubled );
+			session.createMutationQuery( "update Numbers set doubled = :p" )
+					.setParameter( "p", 5 )
+					.executeUpdate();
+		} );
+		scope.inTransaction( session -> {
+			assertEquals( 30, session.find( Numbers.class, 1 ).doubled );
+			session.createMutationQuery( "update Numbers set doubled = coalesce(:p, plain)" )
+					.setParameter( "p", 7 )
+					.executeUpdate();
+		} );
+		scope.inTransaction( session -> {
+			assertEquals( 34, session.find( Numbers.class, 1 ).doubled );
+			session.createMutationQuery( "update Numbers set doubled = plain + 1" ).executeUpdate();
+		} );
+		scope.inSession( session -> assertEquals( 28, session.find( Numbers.class, 1 ).doubled ) );
+	}
+
+	@Entity(name = "Numbers")
+	@Table(name = "wrapped_numbers")
+	static class Numbers {
+		@Id
+		int id = 1;
+
+		@JdbcType(OffsetJdbcType.class)
+		@Column(updatable = false)
+		int plain = 3;
+
+		@JdbcType(OffsetJdbcType.class)
+		@Column(name = "read_number")
+		@ColumnTransformer(read = "read_number - 10")
+		int readOnly = 3;
+
+		@JdbcType(OffsetJdbcType.class)
+		@ColumnTransformer(write = "? * 2")
+		int doubled = 3;
+	}
+
+	public static class OffsetJdbcType extends IntegerJdbcType {
+		@Override
+		public void appendWriteExpression(
+				String expression,
+				Size size,
+				SqlAppender appender,
+				Dialect dialect
+		) {
+			appender.append( '(' );
+			appender.append( expression );
+			appender.append( " + 10)" );
+		}
 	}
 
 	@Entity(name = "ContextEntity")

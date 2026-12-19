@@ -20,10 +20,13 @@ import org.hibernate.boot.spi.MetadataBuildingContext;
 import org.hibernate.dialect.Dialect;
 import org.hibernate.dialect.aggregate.internal.AggregateCastTypeSizingSupport;
 import org.hibernate.engine.jdbc.Size;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.loader.internal.AliasConstantsHelper;
 import org.hibernate.internal.util.QuotingHelper;
-import org.hibernate.metamodel.mapping.ColumnValueTransformer;
 import org.hibernate.metamodel.mapping.JdbcMapping;
+import org.hibernate.metamodel.mapping.transform.internal.SqlColumnTransformer;
+import org.hibernate.metamodel.mapping.transform.spi.ColumnValueTransformer;
+import org.hibernate.metamodel.mapping.transform.spi.ColumnValueTransformerFactory;
 import org.hibernate.sql.Template;
 import org.hibernate.tool.schema.extract.spi.ColumnTypeInformation;
 import org.hibernate.type.BasicType;
@@ -80,7 +83,7 @@ public sealed class Column
 	private String assignmentExpression;
 	private String customWrite;
 	private String customRead;
-	private ColumnValueTransformer valueTransformer;
+	private ColumnValueTransformerFactory valueTransformerFactory;
 	private Column indexColumn;
 	private Size columnSize;
 	private String collation;
@@ -636,15 +639,6 @@ public sealed class Column
 		return customRead != null;
 	}
 
-	public String getReadExpr(Dialect dialect) {
-		return hasCustomRead() ? customRead : getQuotedName( dialect );
-	}
-
-	@Override
-	public String getWriteExpr() {
-		return customWrite != null && !customWrite.isEmpty() ? customWrite : "?";
-	}
-
 	@Override
 	public boolean isFormula() {
 		return false;
@@ -746,23 +740,51 @@ public sealed class Column
 		return customRead;
 	}
 
-	/// The transformation applied whenever this column is read or written
+	/// The factory for the transformation applied when this column is read or written.
 	///
 	/// @since 8.1
 	@Override
 	@Incubating(since = "8.1")
-	public ColumnValueTransformer getValueTransformer() {
-		return valueTransformer;
+	public @Nullable ColumnValueTransformerFactory getValueTransformerFactory() {
+		if ( valueTransformerFactory == null && ( hasCustomRead() || customWrite != null ) ) {
+			return this::sqlTransformer;
+		}
+		return valueTransformerFactory;
 	}
 
+	private ColumnValueTransformer sqlTransformer(SessionFactoryImplementor factory) {
+		// A dialect may have already qualified the read expression with the table placeholder.
+		if ( hasCustomRead() && customRead.contains( Template.TEMPLATE ) ) {
+			return new SqlColumnTransformer( customRead, customWrite );
+		}
+		final var dialect = factory.getJdbcServices().getDialect();
+		return new SqlColumnTransformer(
+				getQuotedName( dialect ),
+				hasCustomRead() ? getTemplate( dialect, factory.getTypeConfiguration() ) : null,
+				getCustomWrite()
+		);
+	}
+
+	/// Supply a transformer shared by all session factories built from this mapping.
+	///
+	/// @see #setValueTransformerFactory
 	/// @since 8.1
 	@Incubating(since = "8.1")
-	public void setValueTransformer(ColumnValueTransformer valueTransformer) {
-		this.valueTransformer = valueTransformer;
+	public void setValueTransformer(@Nullable ColumnValueTransformer transformer) {
+		setValueTransformerFactory( transformer == null ? null : factory -> transformer );
+	}
+
+	/// Supply a factory that resolves the transformer for each session factory.
+	///
+	/// @see #setValueTransformer
+	/// @since 8.1
+	@Incubating(since = "8.1")
+	public void setValueTransformerFactory(@Nullable ColumnValueTransformerFactory valueTransformerFactory) {
+		this.valueTransformerFactory = valueTransformerFactory;
 	}
 
 	/// The column of the same table holding an
-	/// [index][ColumnValueTransformer.Index] of the values of this column
+	/// [index][ColumnValueTransformer.Equality] of the values of this column
 	///
 	/// @since 8.1
 	@Incubating(since = "8.1")
@@ -812,7 +834,7 @@ public sealed class Column
 		assignmentExpression = source.assignmentExpression;
 		customRead = source.customRead;
 		customWrite = source.customWrite;
-		valueTransformer = source.valueTransformer;
+		valueTransformerFactory = source.valueTransformerFactory;
 		options = source.options;
 
 		if ( source.getSqlType() != null ) {
@@ -853,7 +875,7 @@ public sealed class Column
 		copy.assignmentExpression = assignmentExpression;
 		copy.customRead = customRead;
 		copy.customWrite = customWrite;
-		copy.valueTransformer = valueTransformer;
+		copy.valueTransformerFactory = valueTransformerFactory;
 //		copy.specializedTypeDeclaration = specializedTypeDeclaration;
 		copy.columnSize = columnSize;
 		copy.options = options;

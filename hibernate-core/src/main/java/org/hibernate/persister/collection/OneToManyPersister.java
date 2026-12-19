@@ -60,7 +60,6 @@ import org.hibernate.sql.ast.spi.query.from.TableGroup;
 import org.hibernate.sql.ast.spi.query.predicate.Predicate;
 import org.hibernate.sql.ast.spi.model.ColumnValueBinding;
 import org.hibernate.sql.ast.spi.model.ColumnValueParameterList;
-import org.hibernate.sql.ast.spi.model.ColumnWriteFragment;
 import org.hibernate.sql.ast.spi.model.MutatingTableReference;
 import org.hibernate.sql.ast.spi.model.RestrictedTableMutation;
 import org.hibernate.sql.ast.spi.model.TableUpdate;
@@ -718,25 +717,15 @@ public class OneToManyPersister extends AbstractCollectionPersister {
 		foreignKeyDescriptor.getKeyPart().forEachSelectable( (selectionIndex, selectableMapping) -> {
 			final var columnValueParameter = parameterBinders.addColumValueParameter( selectableMapping );
 			final var columnReference = columnValueParameter.getColumnReference();
-			keyRestrictionBindings.add(
-					new ColumnValueBinding( columnReference,
-							new ColumnWriteFragment( "?", columnValueParameter, selectableMapping ) )
-			);
-			valueBindings.add(
-					new ColumnValueBinding( columnReference,
-							new ColumnWriteFragment( "null", selectableMapping ) )
-			);
+			keyRestrictionBindings.add( new ColumnValueBinding( columnReference, selectableMapping, columnValueParameter ) );
+			valueBindings.add( ColumnValueBinding.nullValue( columnReference, selectableMapping ) );
 		} );
 
 		if ( hasIndex() && !indexContainsFormula ) {
 			attributeMapping.getIndexDescriptor().forEachSelectable( (selectionIndex, selectableMapping) -> {
 				if ( selectableMapping.isUpdateable() ) {
-					valueBindings.add(
-							new ColumnValueBinding(
-									new ColumnReference( tableReference, selectableMapping ),
-									new ColumnWriteFragment( "null", selectableMapping )
-							)
-					);
+					final var column = new ColumnReference( tableReference, selectableMapping );
+					valueBindings.add( ColumnValueBinding.nullValue( column, selectableMapping ) );
 				}
 			} );
 		}
@@ -986,7 +975,11 @@ public class OneToManyPersister extends AbstractCollectionPersister {
 		final var indexDescriptor = attributeMapping.getIndexDescriptor();
 		if ( indexDescriptor != null ) {
 			indexDescriptor.decompose(
-					incrementIndexByBase( collection.getIndex( rowValue, rowPosition, this ) ),
+					// the row is inserted by an update of the row of its element
+					getRowMutationIndex(
+							collection.getIndex( rowValue, rowPosition, this ),
+							getCollectionTableMapping().getUpdateDetails()
+					),
 					0,
 					jdbcValueBindings,
 					null,
@@ -1048,7 +1041,10 @@ public class OneToManyPersister extends AbstractCollectionPersister {
 			@Nonnull SharedSessionContractImplementor session,
 			@Nonnull JdbcValueBindings jdbcValueBindings) {
 		getAttributeMapping().getIndexDescriptor().decompose(
-				collection.getIndex( entry, entryPosition, this ),
+				getRowMutationIndex(
+						collection.getIndex( entry, entryPosition, this ),
+						getCollectionTableMapping().getUpdateDetails()
+				),
 				0,
 				jdbcValueBindings,
 				null,

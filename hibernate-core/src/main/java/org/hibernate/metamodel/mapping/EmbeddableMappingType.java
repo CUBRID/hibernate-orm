@@ -5,6 +5,7 @@ import jakarta.annotation.Nullable;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.function.BiConsumer;
 
 import org.hibernate.spi.IndexedConsumer;
@@ -16,6 +17,7 @@ import org.hibernate.metamodel.spi.EmbeddableInstantiator;
 import org.hibernate.metamodel.mapping.internal.ToOneAttributeMapping;
 import org.hibernate.metamodel.spi.EmbeddableRepresentationStrategy;
 import org.hibernate.spi.NavigablePath;
+import org.hibernate.sql.ast.spi.query.expression.Expression;
 import org.hibernate.sql.ast.spi.query.select.SqlSelection;
 import org.hibernate.sql.ast.spi.query.from.TableGroup;
 import org.hibernate.sql.ast.spi.query.from.TableGroupProducer;
@@ -114,6 +116,21 @@ public interface EmbeddableMappingType extends ManagedMappingType, SelectableMap
 	default boolean shouldMutateAggregateMapping() {
 		// For insert and update we always want to mutate the whole aggregate
 		return getAggregateMapping() != null;
+	}
+
+	/**
+	 * Construct the expression for a complete aggregate from its JDBC values.
+	 * When {@link #shouldBindAggregateMapping()} is true, the only value is
+	 * the aggregate itself. Otherwise the values are its components in
+	 * selectable order.
+	 *
+	 * @since 8.1
+	 */
+	default Expression createAggregateWriteExpression(List<? extends Expression> values) {
+		if ( values.size() != 1 ) {
+			throw new IllegalArgumentException( "Expected a single JDBC value for the aggregate" );
+		}
+		return values.get( 0 );
 	}
 
 	default boolean shouldBindAggregateMapping() {

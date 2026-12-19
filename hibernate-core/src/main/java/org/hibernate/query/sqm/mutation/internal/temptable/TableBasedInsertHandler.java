@@ -2,7 +2,6 @@ package org.hibernate.query.sqm.mutation.internal.temptable;
 
 import org.hibernate.dialect.sql.ast.spi.SqlAstTranslationRequest;
 
-import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 import org.hibernate.dialect.temptable.internal.TemporaryTable;
 import org.hibernate.dialect.temptable.internal.TemporaryTableColumn;
@@ -18,7 +17,6 @@ import org.hibernate.id.insert.Binder;
 import org.hibernate.id.insert.InsertGeneratedIdentifierDelegate;
 import org.hibernate.internal.util.MutableObject;
 import org.hibernate.metamodel.mapping.BasicEntityIdentifierMapping;
-import org.hibernate.metamodel.mapping.ColumnValueTransformer;
 import org.hibernate.metamodel.mapping.EntityMappingType;
 import org.hibernate.metamodel.mapping.MappingModelExpressible;
 import org.hibernate.persister.entity.EntityPersister;
@@ -176,13 +174,9 @@ public class TableBasedInsertHandler extends AbstractMutationHandler implements 
 						insertStatement.addTargetColumnReference( new ColumnReference(
 								entityTableReference.getIdentificationVariable(),
 								column.getColumnName(),
-								null,
 								false,
-								null,
-								column.getJdbcMapping(),
-								// The staging table stores transformed values, but
-								// not their indexes, which are computed when copied
-								unindexed( column.getValueTransformer() )
+								column.getValueTransformer(),
+								column.getJdbcMapping()
 						) );
 					}
 					targetPathColumns.add( new Assignment( assignable, (Expression) assignable ) );
@@ -906,50 +900,12 @@ public class TableBasedInsertHandler extends AbstractMutationHandler implements 
 							null,
 							temporaryTableColumn.getJdbcMapping()
 					);
-					// The staging insert has already transformed the values of transformed
-					// columns. Copy the stored values directly, so that encrypted values,
-					// for example, remain encrypted at rest in the temporary table as well.
+					// The staging insert already applied the SQL transformation.
+					// Copy the stored values directly.
 					insertStatement.addTargetColumnReference( columnReference.withoutValueTransformer() );
 					selectClause.addSqlSelection( new SqlSelectionImpl( stagedValue ) );
-					// Compute the index of a transformed value from the staged value.
-					final var transformer = columnReference.getValueTransformer();
-					if ( transformer == null ) {
-						continue;
-					}
-					for ( var index : transformer.getWriteIndexes() ) {
-						insertStatement.addTargetColumnReference( new ColumnReference(
-								columnReference.getQualifier(),
-								index.getColumnName(),
-								false,
-								null,
-								index.getJdbcMapping()
-						) );
-						selectClause.addSqlSelection( new SqlSelectionImpl( index.of( transformer.read( stagedValue ) ) ) );
-					}
 				}
 			}
-		}
-	}
-
-	/// The given transformer, without its [index][ColumnValueTransformer#getIndex()]
-	private static @Nullable ColumnValueTransformer unindexed(@Nullable ColumnValueTransformer transformer) {
-		return transformer == null || transformer.getIndex() == null ? transformer : new UnindexedTransformer( transformer );
-	}
-
-	private record UnindexedTransformer(@Nonnull ColumnValueTransformer transformer) implements ColumnValueTransformer {
-		@Override
-		public @Nonnull Expression read(@Nonnull ColumnReference column) {
-			return transformer.read( column );
-		}
-
-		@Override
-		public @Nonnull Expression write(@Nonnull Expression value) {
-			return transformer.write( value );
-		}
-
-		@Override
-		public @Nonnull Expression write(@Nonnull Expression value, ColumnReference rowIdentifier) {
-			return transformer.write( value, rowIdentifier );
 		}
 	}
 

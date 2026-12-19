@@ -8,6 +8,7 @@ import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -16,6 +17,8 @@ import java.util.function.Function;
 
 import org.hibernate.MappingException;
 import org.hibernate.SharedSessionContract;
+import org.hibernate.dialect.aggregate.internal.AggregateColumnDescriptorAdapter;
+import org.hibernate.dialect.aggregate.spi.AggregateCustomWriteRequest;
 import org.hibernate.engine.FetchTiming;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 import org.hibernate.mapping.Any;
@@ -43,6 +46,8 @@ import org.hibernate.metamodel.spi.EmbeddableInstantiator;
 import org.hibernate.metamodel.spi.EmbeddableRepresentationStrategy;
 import org.hibernate.metamodel.spi.RuntimeModelCreationContext;
 import org.hibernate.spi.NavigablePath;
+import org.hibernate.sql.ast.spi.query.expression.Expression;
+import org.hibernate.sql.ast.spi.query.expression.ParameterizedSqlExpression;
 import org.hibernate.sql.ast.spi.query.from.TableGroup;
 import org.hibernate.sql.ast.spi.query.from.TableGroupProducer;
 import org.hibernate.sql.results.graph.DomainResult;
@@ -160,6 +165,7 @@ public class EmbeddableMappingTypeImpl extends AbstractEmbeddableMapping impleme
 	@Nullable private final Map<Object, ConcreteEmbeddableTypeImpl> concreteEmbeddableByDiscriminator;
 
 	@Nullable private final SelectableMapping aggregateMapping;
+	private final @Nullable String aggregateWriteTemplate;
 	private final boolean aggregateMappingRequiresColumnWriter;
 	private final boolean preferSelectAggregateMapping;
 	private final boolean preferBindAggregateMapping;
@@ -226,6 +232,17 @@ public class EmbeddableMappingTypeImpl extends AbstractEmbeddableMapping impleme
 			final int defaultSqlTypeCode =
 					aggregateMapping.getJdbcMapping().getJdbcType().getDefaultSqlTypeCode();
 			final var aggregateSupport = creationContext.getDialect().getAggregateSupport();
+			final var descriptor = AggregateColumnDescriptorAdapter.aggregate(
+					aggregateColumn,
+					creationContext.getMetadata().getDatabase().getDefaultNamespace()
+			);
+			this.aggregateWriteTemplate = aggregateSupport.aggregateCustomWriteExpression(
+					new AggregateCustomWriteRequest(
+							descriptor,
+							descriptor.components(),
+							creationContext.getTypeConfiguration()
+					)
+			);
 			final int sqlTypeCode =
 					defaultSqlTypeCode == ARRAY
 							? aggregateColumn.getTypeCode()
@@ -237,6 +254,7 @@ public class EmbeddableMappingTypeImpl extends AbstractEmbeddableMapping impleme
 		}
 		else {
 			this.aggregateMapping = null;
+			this.aggregateWriteTemplate = null;
 			this.aggregateMappingRequiresColumnWriter = false;
 			this.preferSelectAggregateMapping = false;
 			this.preferBindAggregateMapping = false;
@@ -361,6 +379,7 @@ public class EmbeddableMappingTypeImpl extends AbstractEmbeddableMapping impleme
 		this.concreteEmbeddableBySubclass = null;
 		this.concreteEmbeddableByDiscriminator = null;
 		this.aggregateMapping = null;
+		this.aggregateWriteTemplate = null;
 		this.aggregateMappingRequiresColumnWriter = false;
 		this.preferSelectAggregateMapping = false;
 		this.preferBindAggregateMapping = false;
@@ -518,13 +537,6 @@ public class EmbeddableMappingTypeImpl extends AbstractEmbeddableMapping impleme
 						columnExpression,
 						selectablePath,
 						selectable.isFormula(),
-						SelectableMappingImpl.customReadExpression( selectable,
-								rootTableKeyColumnNames == null ? null : columnExpression, dialect ),
-						selectable.getWriteExpr(
-								basicValue.getResolution().getJdbcMapping(),
-								dialect,
-								creationContext.getBootModel()
-						),
 						length,
 						arrayLength,
 						precision,
@@ -743,7 +755,7 @@ public class EmbeddableMappingTypeImpl extends AbstractEmbeddableMapping impleme
 			final var column = discriminator.getColumns().get( 0 );
 			assert column != null : "Embeddable discriminators require a column";
 			final var size = column.getColumnSize( creationContext.getDialect(), creationContext.getMetadata() );
-			discriminatorColumnExpression = column.getReadExpr( creationContext.getDialect() );
+			discriminatorColumnExpression = column.getText( creationContext.getDialect() );
 			name = column.getName();
 			length = size.getLength();
 			arrayLength = size.getArrayLength();
@@ -760,7 +772,7 @@ public class EmbeddableMappingTypeImpl extends AbstractEmbeddableMapping impleme
 				isFormula,
 				!isFormula,
 				!isFormula,
-				selectable.getCustomReadExpression(),
+				selectable.getValueTransformer( creationContext.getSessionFactory() ),
 				length,
 				arrayLength,
 				precision,
@@ -1152,6 +1164,17 @@ public class EmbeddableMappingTypeImpl extends AbstractEmbeddableMapping impleme
 	@Override
 	public boolean shouldSelectAggregateMapping() {
 		return preferSelectAggregateMapping;
+	}
+
+	@Override
+	public Expression createAggregateWriteExpression(List<? extends Expression> values) {
+		return aggregateWriteTemplate == null
+				? super.createAggregateWriteExpression( values )
+				: new ParameterizedSqlExpression(
+						aggregateWriteTemplate,
+						values,
+						castNonNull( aggregateMapping ).getJdbcMapping()
+				);
 	}
 
 	@Override

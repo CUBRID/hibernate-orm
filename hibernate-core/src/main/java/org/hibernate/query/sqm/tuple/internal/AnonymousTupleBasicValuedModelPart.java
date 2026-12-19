@@ -9,10 +9,10 @@ import org.hibernate.cache.MutableCacheKeyBuilder;
 import org.hibernate.engine.FetchStyle;
 import org.hibernate.engine.FetchTiming;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
+import org.hibernate.metamodel.mapping.transform.spi.ColumnValueTransformer;
 import org.hibernate.spi.IndexedConsumer;
 import org.hibernate.metamodel.mapping.BasicValuedModelPart;
 import org.hibernate.metamodel.mapping.EntityMappingType;
-import org.hibernate.metamodel.mapping.ColumnValueTransformer;
 import org.hibernate.metamodel.mapping.JdbcMapping;
 import org.hibernate.metamodel.mapping.MappingType;
 import org.hibernate.metamodel.mapping.OwnedValuedModelPart;
@@ -62,7 +62,6 @@ public class AnonymousTupleBasicValuedModelPart implements OwnedValuedModelPart,
 				new SelectableMappingImpl(
 						"",
 						selectionExpression,
-						null,
 						null,
 						null,
 						null,
@@ -150,12 +149,6 @@ public class AnonymousTupleBasicValuedModelPart implements OwnedValuedModelPart,
 		return selectableMapping.getSelectablePath();
 	}
 
-	@Nullable
-	@Override
-	public String getWriteExpression() {
-		return selectableMapping.getWriteExpression();
-	}
-
 	@Nonnull
 	@Override
 	public JdbcMapping getJdbcMapping() {
@@ -175,18 +168,8 @@ public class AnonymousTupleBasicValuedModelPart implements OwnedValuedModelPart,
 	}
 
 	@Override
-	public @Nullable String getCustomReadExpression() {
-		return selectableMapping.getCustomReadExpression();
-	}
-
-	@Override
 	public @Nullable ColumnValueTransformer getValueTransformer() {
 		return selectableMapping.getValueTransformer();
-	}
-
-	@Override
-	public @Nullable String getCustomWriteExpression() {
-		return selectableMapping.getCustomWriteExpression();
 	}
 
 	@Override

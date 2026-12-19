@@ -5,10 +5,10 @@ import jakarta.annotation.Nullable;
 
 import org.hibernate.Incubating;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
-import org.hibernate.metamodel.mapping.ColumnValueTransformer;
 import org.hibernate.metamodel.mapping.JdbcMapping;
 import org.hibernate.metamodel.mapping.SelectableConsumer;
 import org.hibernate.metamodel.mapping.SelectableMapping;
+import org.hibernate.metamodel.mapping.transform.spi.ColumnValueTransformer;
 import org.hibernate.spi.NavigablePath;
 import org.hibernate.sql.ast.spi.query.from.TableReference;
 import org.hibernate.sql.spi.mutation.TableMapping;
@@ -194,21 +194,9 @@ public record TableDescriptorAsTableMapping(
 			return columnDescriptor.getSelectionExpression();
 		}
 
-		@Nullable
-		@Override
-		public String getCustomReadExpression() {
-			return columnDescriptor.getCustomReadExpression();
-		}
-
 		@Override
 		public @Nullable ColumnValueTransformer getValueTransformer() {
 			return columnDescriptor.getValueTransformer();
-		}
-
-		@Nullable
-		@Override
-		public String getCustomWriteExpression() {
-			return columnDescriptor.getCustomWriteExpression();
 		}
 
 		@Override

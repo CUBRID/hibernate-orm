@@ -32,6 +32,7 @@ import org.hibernate.query.sqm.ComparisonOperator;
 import org.hibernate.query.common.FetchClauseType;
 import org.hibernate.query.common.FrameExclusion;
 import org.hibernate.query.common.FrameKind;
+import org.hibernate.sql.ast.spi.query.expression.CastTarget;
 import org.hibernate.sql.ast.spi.translation.Clause;
 import org.hibernate.sql.ast.spi.translation.SqlAstNodeRenderingMode;
 import org.hibernate.sql.ast.spi.query.select.SqlSelection;
@@ -49,7 +50,6 @@ import org.hibernate.sql.ast.spi.query.expression.SqlTupleContainer;
 import org.hibernate.sql.ast.spi.query.expression.Summarization;
 import org.hibernate.sql.ast.spi.query.from.FromClause;
 import org.hibernate.sql.ast.spi.query.from.NamedTableReference;
-import org.hibernate.sql.ast.spi.query.from.QueryPartTableReference;
 import org.hibernate.sql.ast.spi.query.from.TableGroup;
 import org.hibernate.sql.ast.spi.query.from.UnionTableGroup;
 import org.hibernate.sql.ast.spi.query.insert.InsertSelectStatement;
@@ -114,30 +114,6 @@ public class OracleSqlAstTranslator<T extends JdbcOperation> extends SqlAstTrans
 		if ( getCurrentClause() != Clause.INSERT ) {
 			renderTableReferenceIdentificationVariable( tableReference );
 		}
-	}
-
-	// Oracle caches scalar subqueries for equal inputs. Give transformations
-	// which require a fresh result for each row a reference to the outer row.
-	@Override
-	protected ColumnReference getUpdateTargetRowIdentifier() {
-		final var target = getCurrentDmlStatement().getTargetTable();
-		final var alias = target.getIdentificationVariable();
-		final var type = getSessionFactory().getTypeConfiguration().getBasicTypeRegistry()
-				.resolve( Object.class, getDialect().getRowIdSupport().sqlTypeCode() );
-		return new ColumnReference( alias == null ? target.getTableExpression() : alias, "rowid", false, null, type );
-	}
-
-	@Override
-	protected ColumnReference getInsertSourceRowIdentifier() {
-		return new ColumnReference( "src_", "rn_", false, null, getIntegerType() );
-	}
-
-	@Override
-	protected void renderTransformedInsertTable(QueryPartTableReference source) {
-		// Number the result rows after DISTINCT, grouping, and set operations.
-		appendSql( "(select src_.*,rownum rn_ from " );
-		super.renderTransformedInsertTable( source );
-		appendSql( ") src_" );
 	}
 
 	@Override
@@ -683,20 +659,18 @@ public class OracleSqlAstTranslator<T extends JdbcOperation> extends SqlAstTrans
 	}
 
 	@Override
-	protected void renderCasted(Expression expression) {
-		final var expressionType = expression.getExpressionType();
-		if ( expressionType != null && expressionType.getJdbcTypeCount() == 1 ) {
-			final var jdbcType = expressionType.getSingleJdbcMapping().getJdbcType();
-			// Oracle doesn't like casting to blob. The cast function takes care of that for the BLOB cast type,
-			// but not for other types which are stored as BLOB, like JSON
-			if ( jdbcType.getDdlTypeCode() == SqlTypes.BLOB && jdbcType.getCastType() != CastType.BLOB ) {
-				appendSql( "to_blob(" );
-				expression.accept( this );
-				appendSql( CLOSE_PARENTHESIS );
-				return;
-			}
+	protected void renderCasted(Expression expression, CastTarget target) {
+		final var jdbcType = target.getJdbcMapping().getJdbcType();
+		// Oracle doesn't like casting to blob. The cast function handles the BLOB cast type,
+		// but not other types which are stored as BLOB, like JSON.
+		if ( jdbcType.getDdlTypeCode() == SqlTypes.BLOB && jdbcType.getCastType() != CastType.BLOB ) {
+			appendSql( "to_blob(" );
+			expression.accept( this );
+			appendSql( CLOSE_PARENTHESIS );
 		}
-		super.renderCasted( expression );
+		else {
+			super.renderCasted( expression, target );
+		}
 	}
 
 	@Override

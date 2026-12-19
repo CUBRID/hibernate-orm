@@ -11,13 +11,13 @@ import org.hibernate.boot.model.naming.Identifier;
 import org.hibernate.boot.model.naming.ImplicitIndexNameSource;
 import org.hibernate.boot.spi.MetadataBuildingContext;
 import org.hibernate.encryption.internal.Ciphertext;
+import org.hibernate.encryption.internal.EncryptionMapping;
 import org.hibernate.engine.jdbc.Size;
 import org.hibernate.mapping.BasicValue;
 import org.hibernate.mapping.Column;
 import org.hibernate.mapping.PersistentClass;
 import org.hibernate.mapping.Property;
 import org.hibernate.mapping.Table;
-import org.hibernate.sql.ast.internal.encryption.EncryptionTransformer;
 import org.hibernate.type.StandardBasicTypes;
 
 import static org.hibernate.boot.model.process.internal.InferredBasicValueResolver.resolveSqlTypeIndicators;
@@ -93,7 +93,7 @@ public class EncryptedBinder implements AttributeBinder<Encrypted> {
 		final var encryptionContext = annotation.context().isEmpty()
 				? escape( table.getNameIdentifier().getCanonicalName() ) + '.' + escape( column.getCanonicalName() )
 				: annotation.context();
-		final var transformer = new EncryptionTransformer(
+		final var mapping = new EncryptionMapping(
 				entity.getEntityName(),
 				binary,
 				encryptionContext,
@@ -101,9 +101,9 @@ public class EncryptedBinder implements AttributeBinder<Encrypted> {
 				storage,
 				dialect
 		);
-		value.setExplicitJdbcTypeAccess( ignored -> transformer.jdbcType() );
-		EncryptionIntegrator.registerTransformer( context.getBootstrapContext(), transformer );
-		column.setValueTransformer( transformer );
+		value.setExplicitJdbcTypeAccess( ignored -> mapping.jdbcType() );
+		EncryptionIntegrator.registerMapping( context.getBootstrapContext(), mapping );
+		column.setValueTransformerFactory( mapping );
 	}
 
 	// Distinguish the column "b.c" of table "a" from the column "c" of table "a.b".

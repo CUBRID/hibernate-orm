@@ -19,7 +19,6 @@ import org.hibernate.jdbc.Expectation;
 import org.hibernate.sql.spi.mutation.MutationOperation;
 import org.hibernate.sql.ast.spi.model.ColumnValueBinding;
 import org.hibernate.sql.ast.spi.model.ColumnValueParameterList;
-import org.hibernate.sql.ast.spi.model.ColumnWriteFragment;
 import org.hibernate.sql.ast.spi.model.MutatingTableReference;
 import org.hibernate.sql.ast.internal.model.builder.CollectionRowDeleteByUpdateSetNullBuilder;
 import org.hibernate.sql.ast.spi.model.builder.TableUpdateBuilderStandard;
@@ -1271,7 +1270,11 @@ public abstract class AbstractOneToManyDecomposer implements OneToManyDecomposer
 		final var indexDescriptor = attributeMapping.getIndexDescriptor();
 		if ( indexDescriptor != null ) {
 			indexDescriptor.decompose(
-					persister.incrementIndexByBase( collection.getIndex( rowValue, rowPosition, persister ) ),
+					// the row is inserted by an update of the row of its element
+					persister.getRowMutationIndex(
+							collection.getIndex( rowValue, rowPosition, persister ),
+							persister.getCollectionTableDescriptor().updateDetails()
+					),
 					(valueIndex, jdbcValue, jdbcValueMapping) -> {
 						if ( jdbcValueMapping.isUpdateable() ) {
 							jdbcValueBindings.bindAssignment( valueIndex, jdbcValue, jdbcValueMapping );
@@ -1341,7 +1344,10 @@ public abstract class AbstractOneToManyDecomposer implements OneToManyDecomposer
 			SharedSessionContractImplementor session,
 			JdbcValueBindings jdbcValueBindings) {
 		persister.getAttributeMapping().getIndexDescriptor().decompose(
-				persister.incrementIndexByBase( collection.getIndex( entry, entryPosition, persister ) ),
+				persister.getRowMutationIndex(
+						collection.getIndex( entry, entryPosition, persister ),
+						persister.getCollectionTableDescriptor().updateDetails()
+				),
 				(valueIndex, jdbcValue, jdbcValueMapping) -> {
 					if ( jdbcValueMapping.isUpdateable() ) {
 						jdbcValueBindings.bindValue(
@@ -1563,7 +1569,8 @@ public abstract class AbstractOneToManyDecomposer implements OneToManyDecomposer
 				keyRestrictionBindings.add(
 						new ColumnValueBinding(
 								parameter.getColumnReference(),
-								new ColumnWriteFragment( "?", parameter, selectableMapping )
+								selectableMapping,
+								parameter
 						)
 				);
 			}

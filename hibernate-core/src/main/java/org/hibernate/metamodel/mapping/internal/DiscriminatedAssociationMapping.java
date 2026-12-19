@@ -107,8 +107,7 @@ public class DiscriminatedAssociationMapping implements MappingType, FetchOption
 				parentSelectablePath != null
 						? parentSelectablePath.append( metaColumn.getQuotedName( dialect ) )
 						: new SelectablePath( metaColumn.getQuotedName( dialect ) ),
-				SelectableMappingImpl.customReadExpression( metaColumn, null, dialect ),
-				metaColumn.getCustomWriteExpression(),
+				metaColumn.getValueTransformer( sessionFactory ),
 				metaSize.getLength(),
 				metaSize.getArrayLength(),
 				metaSize.getPrecision(),
@@ -133,8 +132,7 @@ public class DiscriminatedAssociationMapping implements MappingType, FetchOption
 				parentSelectablePath != null
 						? parentSelectablePath.append( keyColumn.getQuotedName( dialect ) )
 						: new SelectablePath( keyColumn.getQuotedName( dialect ) ),
-				SelectableMappingImpl.customReadExpression( keyColumn, null, dialect ),
-				keyColumn.getCustomWriteExpression(),
+				keyColumn.getValueTransformer( sessionFactory ),
 				keySize.getLength(),
 				keySize.getArrayLength(),
 				keySize.getPrecision(),

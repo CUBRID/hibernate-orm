@@ -23,6 +23,8 @@ import org.hibernate.context.spi.MultiTenancy;
 import org.hibernate.dialect.encryption.spi.KeyRotationSupport.KeyRotationBatch;
 import org.hibernate.dialect.pagination.spi.PaginationRequest;
 import org.hibernate.encryption.internal.Ciphertext;
+import org.hibernate.encryption.internal.EncryptionMapping;
+import org.hibernate.encryption.internal.KeyRotationPhase;
 import org.hibernate.encryption.internal.KeySource;
 import org.hibernate.encryption.internal.KeySource.Access;
 import org.hibernate.encryption.internal.KeyVersions;
@@ -36,8 +38,6 @@ import org.hibernate.mapping.Table;
 import org.hibernate.metamodel.mapping.JdbcMapping;
 import org.hibernate.persister.state.internal.NativeTemporalStateManagement;
 import org.hibernate.resource.transaction.spi.DdlTransactionIsolator;
-import org.hibernate.sql.ast.internal.encryption.EncryptionTransformer;
-import org.hibernate.sql.ast.internal.encryption.KeyRotationPhase;
 import org.hibernate.tool.schema.Action;
 import org.hibernate.tool.schema.spi.ContributableMatcher;
 import org.hibernate.tool.schema.spi.SchemaFilter;
@@ -84,7 +84,7 @@ final class EncryptionKeyRotation {
 	private record EncryptedColumn(
 			Table table,
 			Column column,
-			EncryptionTransformer encryption,
+			EncryptionMapping encryption,
 			@Nullable TenantScope scope
 	) {}
 
@@ -291,7 +291,7 @@ final class EncryptionKeyRotation {
 
 	private void collectColumns(Table table, boolean allTenantSpecific) {
 		for ( var column : table.getColumns() ) {
-			if ( column.getValueTransformer() instanceof EncryptionTransformer encryption ) {
+			if ( column.getValueTransformerFactory() instanceof EncryptionMapping encryption ) {
 				final var entity = metadata.getEntityBinding( encryption.entityName() );
 				final var tenant = entity.getTenantIdProperty();
 				if ( tenantId == null || tenant != null || allTenantSpecific ) {
@@ -311,7 +311,7 @@ final class EncryptionKeyRotation {
 		}
 	}
 
-	private TenantScope tenantScope(Table table, EncryptionTransformer encryption, Property tenant) {
+	private TenantScope tenantScope(Table table, EncryptionMapping encryption, Property tenant) {
 		final var dialect = database.getDialect();
 		if ( tenant.getSelectables().get( 0 ) instanceof Column column ) {
 			final var discriminator = column.getQuotedName( dialect );

@@ -2,24 +2,23 @@ package org.hibernate.sql.ast.spi.query.expression;
 
 import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.function.Consumer;
 
 import org.hibernate.Incubating;
-import org.hibernate.metamodel.mapping.ColumnValueTransformer;
 import org.hibernate.metamodel.mapping.JdbcMapping;
 import org.hibernate.metamodel.mapping.SelectableMapping;
 import org.hibernate.metamodel.mapping.SelectablePath;
+import org.hibernate.metamodel.mapping.transform.spi.ColumnValueTransformer;
 import org.hibernate.sql.ast.spi.SqlAstWalker;
 import org.hibernate.sql.spi.SqlAppender;
-import org.hibernate.sql.spi.StringBuilderSqlAppender;
 import org.hibernate.sql.ast.spi.query.from.TableReference;
 import org.hibernate.sql.ast.spi.query.update.Assignable;
 
 import jakarta.annotation.Nullable;
 
 import static org.hibernate.internal.util.StringHelper.nullIfEmpty;
+import static org.hibernate.internal.util.StringHelper.qualifyConditionally;
 import static org.hibernate.internal.util.StringHelper.replace;
 import static org.hibernate.sql.Template.TEMPLATE;
 
@@ -36,20 +35,11 @@ public class ColumnReference implements Expression, Assignable {
 	private final String columnExpressionTemplate;
 	private final @Nullable SelectablePath selectablePath;
 	private final boolean isFormula;
-	private final @Nullable String readExpression;
 	private final JdbcMapping jdbcMapping;
 	private final @Nullable ColumnValueTransformer valueTransformer;
 
 	public ColumnReference(TableReference tableReference, SelectableMapping selectableMapping) {
-		this(
-				tableReference.getIdentificationVariable(),
-				selectableMapping.getSelectionExpression(),
-				selectableMapping.getSelectablePath(),
-				selectableMapping.isFormula(),
-				selectableMapping.getCustomReadExpression(),
-				selectableMapping.getJdbcMapping(),
-				selectableMapping.getValueTransformer()
-		);
+		this( tableReference.getIdentificationVariable(), selectableMapping );
 	}
 
 	public ColumnReference(TableReference tableReference, String mapping, JdbcMapping jdbcMapping) {
@@ -64,15 +54,7 @@ public class ColumnReference implements Expression, Assignable {
 	}
 
 	public ColumnReference(@Nullable String qualifier, SelectableMapping selectableMapping) {
-		this(
-				qualifier,
-				selectableMapping.getSelectionExpression(),
-				selectableMapping.getSelectablePath(),
-				selectableMapping.isFormula(),
-				selectableMapping.getCustomReadExpression(),
-				selectableMapping.getJdbcMapping(),
-				selectableMapping.getValueTransformer()
-		);
+		this( qualifier, selectableMapping, selectableMapping.getJdbcMapping() );
 	}
 
 	public ColumnReference(@Nullable String qualifier, SelectableMapping selectableMapping, JdbcMapping jdbcMapping) {
@@ -81,9 +63,8 @@ public class ColumnReference implements Expression, Assignable {
 				selectableMapping.getSelectionExpression(),
 				selectableMapping.getSelectablePath(),
 				selectableMapping.isFormula(),
-				selectableMapping.getCustomReadExpression(),
-				jdbcMapping,
-				selectableMapping.getValueTransformer()
+				selectableMapping.getValueTransformer(),
+				jdbcMapping
 		);
 	}
 
@@ -91,25 +72,20 @@ public class ColumnReference implements Expression, Assignable {
 			TableReference tableReference,
 			String columnExpression,
 			boolean isFormula,
-			@Nullable String customReadExpression,
-			JdbcMapping jdbcMapping) {
-		this(
-				tableReference.getIdentificationVariable(),
-				columnExpression,
-				null,
-				isFormula,
-				customReadExpression,
-				jdbcMapping
-		);
+			@Nullable ColumnValueTransformer valueTransformer,
+			JdbcMapping jdbcMapping
+	) {
+		this( tableReference.getIdentificationVariable(), columnExpression, isFormula, valueTransformer, jdbcMapping );
 	}
 
 	public ColumnReference(
 			@Nullable String qualifier,
 			String columnExpression,
 			boolean isFormula,
-			@Nullable String customReadExpression,
-			JdbcMapping jdbcMapping) {
-		this( qualifier, columnExpression, null, isFormula, customReadExpression, jdbcMapping );
+			@Nullable ColumnValueTransformer valueTransformer,
+			JdbcMapping jdbcMapping
+	) {
+		this( qualifier, columnExpression, null, isFormula, valueTransformer, jdbcMapping );
 	}
 
 	public ColumnReference(
@@ -117,22 +93,9 @@ public class ColumnReference implements Expression, Assignable {
 			String columnExpression,
 			@Nullable SelectablePath selectablePath,
 			boolean isFormula,
-			@Nullable String customReadExpression,
-			JdbcMapping jdbcMapping) {
-		this( qualifier, columnExpression, selectablePath, isFormula, customReadExpression, jdbcMapping, null );
-	}
-
-	/// @param valueTransformer any transformation applied when the column is read
-	///
-	/// @since 8.1
-	public ColumnReference(
-			@Nullable String qualifier,
-			String columnExpression,
-			@Nullable SelectablePath selectablePath,
-			boolean isFormula,
-			@Nullable String customReadExpression,
-			JdbcMapping jdbcMapping,
-			@Nullable ColumnValueTransformer valueTransformer) {
+			@Nullable ColumnValueTransformer valueTransformer,
+			JdbcMapping jdbcMapping
+	) {
 		this.qualifier = nullIfEmpty( qualifier );
 		this.columnExpressionTemplate = columnExpression;
 
@@ -145,7 +108,6 @@ public class ColumnReference implements Expression, Assignable {
 				: selectablePath;
 
 		this.isFormula = isFormula;
-		this.readExpression = customReadExpression;
 		this.jdbcMapping = jdbcMapping;
 		this.valueTransformer = isFormula ? null : valueTransformer;
 	}
@@ -163,10 +125,6 @@ public class ColumnReference implements Expression, Assignable {
 		return columnExpression;
 	}
 
-	public @Nullable String getReadExpression() {
-		return readExpression;
-	}
-
 	public @Nullable String getSelectableName() {
 		return selectablePath == null ? null : selectablePath.getSelectableName();
 	}
@@ -180,8 +138,6 @@ public class ColumnReference implements Expression, Assignable {
 	}
 
 	/// The transformation which must be applied when this column is read, if any.
-	/// The [read expression][#appendReadExpression(SqlAppender)] does not include
-	/// it, since its expression may contain JDBC parameters.
 	///
 	/// @since 8.1
 	@Incubating(since = "8.1")
@@ -203,35 +159,7 @@ public class ColumnReference implements Expression, Assignable {
 	/// @since 8.1
 	@Incubating(since = "8.1")
 	public ColumnReference withoutValueTransformer(@Nullable String qualifier) {
-		return new ColumnReference( qualifier, columnExpression, selectablePath, false, readExpression, jdbcMapping, null );
-	}
-
-	public String getExpressionText() {
-		final StringBuilder sb = new StringBuilder();
-		appendReadExpression( new StringBuilderSqlAppender( sb ) );
-		return sb.toString();
-	}
-
-	public void appendReadExpression(SqlAppender appender) {
-		appendReadExpression( appender, qualifier );
-	}
-
-	public void appendReadExpression(@Nullable String qualifier, Consumer<String> appender) {
-		if ( isFormula ) {
-			appender.accept( renderColumnExpression( columnExpressionTemplate, qualifier ) );
-		}
-		else if ( readExpression != null ) {
-			appender.accept( qualifier == null
-					? replace( readExpression, TEMPLATE + '.', "" )
-					: replace( readExpression, TEMPLATE, qualifier ) );
-		}
-		else {
-			if ( qualifier != null ) {
-				appender.accept( qualifier );
-				appender.accept( "." );
-			}
-			appender.accept( columnExpression );
-		}
+		return new ColumnReference( qualifier, columnExpressionTemplate, selectablePath, isFormula, null, jdbcMapping );
 	}
 
 	private static String renderColumnExpression(String template, @Nullable String qualifier) {
@@ -240,8 +168,13 @@ public class ColumnReference implements Expression, Assignable {
 				: replace( template, TEMPLATE, qualifier );
 	}
 
-	public void appendReadExpression(SqlAppender appender, @Nullable String qualifier) {
-		appendReadExpression( qualifier, appender::appendSql );
+	public void appendColumnExpression(SqlAppender appender, @Nullable String qualifier) {
+		if ( isFormula ) {
+			appender.appendSql( renderColumnExpression( columnExpressionTemplate, qualifier ) );
+		}
+		else {
+			appendColumnForWrite( appender, qualifier );
+		}
 	}
 
 	public void appendColumnForWrite(SqlAppender appender) {
@@ -272,12 +205,8 @@ public class ColumnReference implements Expression, Assignable {
 
 	@Override
 	public String toString() {
-		return String.format(
-				Locale.ROOT,
-				"%s(%s)",
-				getClass().getSimpleName(),
-				getExpressionText()
-		);
+		final var name = isFormula ? columnExpression : qualifyConditionally( qualifier, columnExpression );
+		return getClass().getSimpleName() + '(' + name + ')';
 	}
 
 	@Override
@@ -294,7 +223,6 @@ public class ColumnReference implements Expression, Assignable {
 				&& Objects.equals( qualifier, that.qualifier )
 				&& Objects.equals( columnExpression, that.columnExpression )
 				&& Objects.equals( columnExpressionTemplate, that.columnExpressionTemplate )
-				&& Objects.equals( readExpression, that.readExpression )
 				&& valueTransformer == that.valueTransformer;
 	}
 
@@ -304,7 +232,6 @@ public class ColumnReference implements Expression, Assignable {
 		result = 31 * result + ( columnExpression != null ? columnExpression.hashCode() : 0 );
 		result = 31 * result + columnExpressionTemplate.hashCode();
 		result = 31 * result + ( isFormula ? 1 : 0 );
-		result = 31 * result + ( readExpression != null ? readExpression.hashCode() : 0 );
 		result = 31 * result + Objects.hashCode( valueTransformer );
 		return result;
 	}

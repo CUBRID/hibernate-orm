@@ -79,6 +79,7 @@ import org.hibernate.type.descriptor.java.MutabilityPlan;
 import jakarta.annotation.Nullable;
 
 import static org.hibernate.bytecode.enhance.spi.LazyPropertyInitializer.UNFETCHED_PROPERTY;
+import static org.hibernate.engine.internal.CacheHelper.putFromLoad;
 import static org.hibernate.engine.internal.CacheHelper.writingToCache;
 import static org.hibernate.engine.internal.ManagedTypeHelper.asPersistentAttributeInterceptable;
 import static org.hibernate.engine.internal.ManagedTypeHelper.isPersistentAttributeInterceptable;
@@ -874,6 +875,18 @@ public class EntityInitializerImpl
 			if ( initializer != null
 					&& ( maybeLazySet == null || maybeLazySet.get( i ) ) ) {
 				initializer.resolveFromPreviousRow( rowProcessingState );
+			}
+		}
+		if ( maybeLazySet != null && rowProcessingState.needsResolveState() ) {
+			// The initializers skipped above never see this row, but a row of a fetched collection
+			// must still be read to correctly populate the query cache, since a query cache hit
+			// might find the collection uninitialized, and then initializes it from the cached rows
+			final var collectionInitializers = collectionContainingSubInitializers[subclassId];
+			for ( int i = 0; i < collectionInitializers.length; i++ ) {
+				final var initializer = collectionInitializers[i];
+				if ( initializer != null && !maybeLazySet.get( i ) ) {
+					initializer.resolveState( rowProcessingState );
+				}
 			}
 		}
 	}
@@ -2023,12 +2036,14 @@ public class EntityInitializerImpl
 		final var cachePutEvent = eventMonitor.beginCachePutEvent();
 		try {
 			eventListenerManager.cachePutStart();
-			cacheContentChanged = cacheAccess.putFromLoad(
+			cacheContentChanged = putFromLoad(
 					session,
+					cacheAccess,
 					cacheKey,
 					data.concreteDescriptor.getCacheEntryStructure().structure( cacheEntry ),
 					version,
-					minimalPutsEnabled
+					minimalPutsEnabled,
+					fetchOptions.cacheStoreMode()
 			);
 		}
 		finally {
@@ -2204,7 +2219,9 @@ public class EntityInitializerImpl
 			if ( rowIdAssembler != null ) {
 				rowIdAssembler.resolveState( data.getRowProcessingState() );
 			}
-			if ( data.concreteDescriptor == null ) {
+			// When an already fetched collection is skipped, resolveKey() hasn't reset the
+			// descriptor, and the previous element might belong to a different subclass.
+			if ( data.concreteDescriptor == null || data.getState() == State.UNINITIALIZED ) {
 				data.concreteDescriptor = data.defaultConcreteDescriptor;
 				if ( data.concreteDescriptor == null ) {
 					data.concreteDescriptor = determineConcreteEntityDescriptor( data );
