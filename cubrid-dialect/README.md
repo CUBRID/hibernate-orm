@@ -73,6 +73,10 @@ main과 다른 점(main에는 없고 jar에만 있는 코드):
   자리에서 바꿀 수 없습니다. Hibernate는 이 값을 테스트에서만 읽습니다. `BlobLocatorTest`와
   `ClobLocatorTest`는 LOB을 그 자리에서 바꾸는 단계를 건너뛰고, `LobMergeTest`는 통째로 건너뜁니다. main의
   테스트도 CUBRID를 이렇게 분류해 같은 부분을 건너뜁니다.
+- 오류 코드 -4(엔진의 ER_INTERRUPTED, "Has been interrupted.")를 `QueryTimeoutException`으로 바꿉니다. 문장이
+  시간 제한에 걸려 끊기면 CUBRID가 이 오류를 냅니다. 바꾸지 않으면 일반 JDBC 예외가 되어, JPA가 트랜잭션
+  전체를 롤백 전용으로 만듭니다. main의 방언에는 아직 없고, main에서는 이를 확인하는 `FollowOnLockingTest`가
+  모든 DB에서 꺼져 있습니다.
 
 ## 빌드
 

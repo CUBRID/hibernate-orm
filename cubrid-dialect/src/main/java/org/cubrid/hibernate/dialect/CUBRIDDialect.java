@@ -10,6 +10,7 @@ import java.util.Date;
 import java.util.TimeZone;
 import java.util.UUID;
 
+import org.hibernate.QueryTimeoutException;
 import org.hibernate.boot.model.FunctionContributions;
 import org.hibernate.boot.model.TypeContributions;
 import org.hibernate.dialect.DatabaseVersion;
@@ -996,6 +997,8 @@ public class CUBRIDDialect extends Dialect {
 			case -493 -> new SQLGrammarException( message, sqlException, sql );
 			//the deadlock victim
 			case -72 -> new LockAcquisitionException( message, sqlException, sql );
+			//"Has been interrupted.", as when the query timeout cuts a statement short
+			case -4 -> new QueryTimeoutException( message, sqlException, sql );
 			default -> null;
 		};
 	}
