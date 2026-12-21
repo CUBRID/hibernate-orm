@@ -66,9 +66,13 @@ Hibernate main의 `b4823696cea`(2026-12-15)를 기준으로 옮겼습니다. 6.6
 - 예약어인 CTE 이름과 열 이름에 따옴표를 붙이는 수정: Hibernate 본체를 고친 것이라 jar로 옮길 수 없습니다.
 - `CUBRIDTransactionConcurrencyResolver`(HHH-20881): 6.6에는 상위 클래스가 없습니다.
 
-알려진 차이: 6.6의 `Dialect`에는 Hibernate 7에서 없어진 `supportsLobValueChangePropagation()`이 있고 기본값이
-`true`입니다. main에는 이 메서드가 없어서 jar도 재정의하지 않으므로, 6.6의 `BlobLocatorTest`와
-`ClobLocatorTest`가 LOB 값을 바꾸려다 실패합니다.
+main과 다른 점(main에는 없고 jar에만 있는 코드):
+
+- `supportsLobValueChangePropagation()`이 `false`를 돌려줍니다. 6.6의 `Dialect`에만 있는 메서드(기본값
+  `true`, Hibernate 7에서 없어짐)라 main에는 없습니다. jar는 LOB을 값으로 읽어 오므로 읽어 온 LOB을 그
+  자리에서 바꿀 수 없습니다. Hibernate는 이 값을 테스트에서만 읽습니다. `BlobLocatorTest`와
+  `ClobLocatorTest`는 LOB을 그 자리에서 바꾸는 단계를 건너뛰고, `LobMergeTest`는 통째로 건너뜁니다. main의
+  테스트도 CUBRID를 이렇게 분류해 같은 부분을 건너뜁니다.
 
 ## 빌드
 
@@ -103,7 +107,8 @@ cubrid-dialect/samples/run.sh                     # 샘플 앱. publishToMavenLo
    git log --oneline b4823696cea..upstream/main -- 'hibernate-community-dialects/src/main/java/org/hibernate/community/dialect/*CUBRID*'
    ```
 
-2. 바뀐 내용을 `src/main/java/org/cubrid/hibernate/dialect/`의 같은 클래스에 옮깁니다.
+2. 바뀐 내용을 `src/main/java/org/cubrid/hibernate/dialect/`의 같은 클래스에 옮깁니다. 위의 "main과 다른
+   점"에 적은 코드는 그대로 둡니다.
 3. 6.6.12에 없는 API가 필요하면 옮기지 않고, 위의 "옮기지 않은 것"에 이유와 함께 적습니다.
 4. 이 README의 기준 커밋을 바꿉니다.
 5. push하면 CI가 Hibernate 테스트와 샘플 앱을 돌리고, 직전 매일 실행과 비교한 결과를 보여 줍니다.

@@ -367,6 +367,12 @@ public class CUBRIDDialect extends Dialect {
 	}
 
 	@Override
+	public boolean supportsLobValueChangePropagation() {
+		//a LOB read from the database is a materialized copy, so it cannot be changed in place
+		return false;
+	}
+
+	@Override
 	public NationalizationSupport getNationalizationSupport() {
 		//CUBRID has no nvarchar/nclob, so nationalized types map to the regular varchar/clob
 		return NationalizationSupport.IMPLICIT;
