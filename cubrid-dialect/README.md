@@ -163,6 +163,8 @@ gate는 JUnit 5용이 `DialectFeatureChecks`, JUnit 4용이 `DialectChecks`에 �
 | 생성 열(generated column)이 없음 | skip(클래스) | `GeneratedAlwaysTest` |
 | boolean 타입이 없고 tinyint는 smallint와 같으며, numeric과 decimal의 정밀도는 38까지 | skip | `NativeQueryResultTypeAutoDiscoveryTest` 5개 |
 | CUBRID에 `datediff`가 따로 있어 `datediff(unit, x, y)` 형태를 쓸 수 없음 | skip | `FunctionTests#testDateAddDiffFunctions` |
+| varchar를 bit varying으로 cast할 수 없음(행이 있을 때만 오류가 나므로 빈 테이블에서는 통과) | skip | `FunctionTests#testCastBinaryWithLength` |
+| UUID 타입이 없어 방언이 varchar로 저장하므로, 그 열을 바이트로 읽으면 타입 변환 오류 | skip | `FunctionTests#testUUIDColumnFunction` |
 | 방언이 `listagg`를 등록하지 않음 | gate `SupportsListagg` | `HQLTest` 1개 |
 | `zone`이 CUBRID 예약어라 `Template`이 열 이름으로 보지 않음 | skip | `TemplateTest#templateLiterals` |
 | 방언이 예약어 이름을 따옴표로 감싸므로, 예약어 이름으로 일부러 실패시키는 DDL이 성공함 | gate `NoAutoQuotingEnabled` | `SchemaMigratorHaltOnErrorTest`, `SchemaUpdateHaltOnErrorTest` |
@@ -182,6 +184,9 @@ gate는 JUnit 5용이 `DialectFeatureChecks`, JUnit 4용이 `DialectChecks`에 �
 | `NativeQueryResultBuilderTests#testNativeQueryWithResultClass` | `data`가 CUBRID 예약어라 네이티브 SQL의 열을 별칭으로 한정함(`be.data`) | HHH-20885 |
 | `OverrideStandardJavaTypeTest` | `language`가 CUBRID 예약어라 네이티브 SQL의 열 이름을 방언으로 따옴표 처리함 | HHH-19506 |
 | `InsertOrderingSelfReferenceTest`, `JoinedSubclassWithExplicitDiscriminatorTest` | 구분 열 이름이 예약어 `type`이라 방언이 따옴표로 감싸서 기대한 SQL이나 이름과 달라지므로, 예약어가 아닌 이름으로 바꿈 | HHH-20538 |
+| `InsertOrderingSelfReferenceTest`(`BaseInsertOrderingTest`) | 방언이 `"Parameter"`, `"parent_id"`처럼 따옴표로 감싼 SQL을 만들므로, 기대하는 SQL을 여러 형태로 받게 함 | HHH-19506 |
+| `AttributeJoinWithJoinedInheritanceTest#testLeftJoinSelectFk` | 순서를 정하지 않은 쿼리의 결과 순서를 확인하므로 `order by r.id`를 더함(11.2에서 순서가 바뀌어 실패) | HHH-20250 |
+| 모든 테스트(`hibernate.properties`) | CUBRID에는 임시 테이블이 없어 HQL의 다중 테이블 update, delete, insert가 쓰는 `HTE_` 테이블을 일반 테이블로 만듦. 테스트 도구 밖에서 SessionFactory를 만드는 클래스는 이 테이블을 지우지 않아서, 이름이 같고 열이 다른 테이블을 쓰는 다음 클래스가 실패함(`AccessMappingTest`가 남긴 `HTE_Animal` 때문에 `BulkManipulationTest#testInsertWithManyToOne` 실패). SessionFactory를 닫을 때 지우도록 `hibernate.query.mutation_strategy.persistent.drop_tables=true`를 더함 | HHH-18967 |
 | `JavaTimeJdbcTypeTests`, `GlobalJavaTimeJdbcTypeTests`의 `testLocalTime` | time에 소수 초가 없으므로 시작 값을 초 단위로 맞춤 | HHH-17576 |
 | `JsonEmbeddableTest`, `NestedJsonEmbeddableTest`(`EmbeddableAggregate`) | CUBRID는 밀리초까지 저장하므로 테스트 값의 소수 초를 1마이크로초에서 3밀리초로 바꿈 | HHH-18801 |
 | `MergeRecordEmbeddedIdTest`, `RecordIdClassTest` | 서로 참조하는 행을 `delete` 한 문장으로 지우면 CUBRID는 행마다 외래 키를 검사해 실패하므로, 정리를 truncate로 바꿈 | `19893b89d76` |
