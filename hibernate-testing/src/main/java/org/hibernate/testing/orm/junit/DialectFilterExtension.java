@@ -10,6 +10,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 
+import org.hibernate.community.dialect.CUBRIDDialect;
 import org.hibernate.dialect.Dialect;
 
 import org.junit.jupiter.api.extension.ConditionEvaluationResult;
@@ -158,6 +159,14 @@ public class DialectFilterExtension implements ExecutionCondition {
 		}
 	}
 
+	public static boolean dialectMatches(Class<? extends Dialect> dialectClass, boolean matchSubTypes, Dialect dialect) {
+		// a skip for CUBRIDDialect also covers the dialect of cubrid-dialect
+		if ( dialectClass == CUBRIDDialect.class && DialectFeatureChecks.isCUBRID( dialect ) ) {
+			return true;
+		}
+		return matchSubTypes ? dialectClass.isInstance( dialect ) : dialectClass.equals( dialect.getClass() );
+	}
+
 	private ConditionEvaluationResult evaluateSkipConditions(ExtensionContext context, Dialect dialect, String enabledResult) {
 		final Collection<SkipForDialect> effectiveSkips = TestingUtil.collectAnnotations(
 				context,
@@ -199,28 +208,14 @@ public class DialectFilterExtension implements ExecutionCondition {
 				);
 
 				if ( versionsMatch ) {
-					if ( effectiveSkipForDialect.matchSubTypes() ) {
-						if ( effectiveSkipForDialect.dialectClass().isInstance( dialect ) ) {
-							return ConditionEvaluationResult.disabled( "Matched @SkipForDialect" );
-						}
-					}
-					else {
-						if ( effectiveSkipForDialect.dialectClass().equals( dialect.getClass() ) ) {
-							return ConditionEvaluationResult.disabled( "Matched @SkipForDialect" );
-						}
+					if ( dialectMatches( effectiveSkipForDialect.dialectClass(), effectiveSkipForDialect.matchSubTypes(), dialect ) ) {
+						return ConditionEvaluationResult.disabled( "Matched @SkipForDialect" );
 					}
 				}
 			}
 			else {
-				if ( effectiveSkipForDialect.matchSubTypes() ) {
-					if ( effectiveSkipForDialect.dialectClass().isInstance( dialect ) ) {
-						return ConditionEvaluationResult.disabled( "Matched @SkipForDialect" );
-					}
-				}
-				else {
-					if ( effectiveSkipForDialect.dialectClass().equals( dialect.getClass() ) ) {
-						return ConditionEvaluationResult.disabled( "Matched @SkipForDialect" );
-					}
+				if ( dialectMatches( effectiveSkipForDialect.dialectClass(), effectiveSkipForDialect.matchSubTypes(), dialect ) ) {
+					return ConditionEvaluationResult.disabled( "Matched @SkipForDialect" );
 				}
 			}
 		}

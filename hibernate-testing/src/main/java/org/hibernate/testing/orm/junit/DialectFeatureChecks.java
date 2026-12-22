@@ -9,6 +9,7 @@ package org.hibernate.testing.orm.junit;
 import java.sql.Types;
 
 import org.hibernate.boot.model.TruthValue;
+import org.hibernate.community.dialect.CUBRIDDialect;
 import org.hibernate.community.dialect.FirebirdDialect;
 import org.hibernate.community.dialect.InformixDialect;
 import org.hibernate.dialect.AbstractHANADialect;
@@ -485,7 +486,8 @@ abstract public class DialectFeatureChecks {
 			return !( dialect instanceof H2Dialect
 					|| dialect instanceof MySQLDialect
 					|| dialect instanceof SybaseDialect
-					|| dialect instanceof DerbyDialect );
+					|| dialect instanceof DerbyDialect
+					|| isCUBRID( dialect ) );
 		}
 	}
 
@@ -713,5 +715,65 @@ abstract public class DialectFeatureChecks {
 		public boolean apply(Dialect dialect) {
 			return dialect.getNationalizationSupport() == NationalizationSupport.EXPLICIT;
 		}
+	}
+
+	public static class SupportsNestedJoinGroups implements DialectFeatureCheck {
+		public boolean apply(Dialect dialect) {
+			// CUBRID accepts a parenthesized joined table as a from item, but not as the right
+			// operand of a join, and an outer join of such a group cannot be flattened into a
+			// sequence of joins without changing which rows are null-extended
+			return !isCUBRID( dialect );
+		}
+	}
+
+	public static class SupportsJdbcEscapes implements DialectFeatureCheck {
+		public boolean apply(Dialect dialect) {
+			return !isCUBRID( dialect );
+		}
+	}
+
+	public static class SupportsWindowFrames implements DialectFeatureCheck {
+		public boolean apply(Dialect dialect) {
+			// CUBRID has window functions, but no ROWS or RANGE frame clause
+			return !isCUBRID( dialect );
+		}
+	}
+
+	public static class SupportsTimestampPrecision0 implements DialectFeatureCheck {
+		public boolean apply(Dialect dialect) {
+			// a CUBRID datetime always keeps milliseconds
+			return !isCUBRID( dialect );
+		}
+	}
+
+	public static class SupportsMicroSecondPrecision implements DialectFeatureCheck {
+		public boolean apply(Dialect dialect) {
+			// a CUBRID datetime stops at milliseconds
+			return !isCUBRID( dialect );
+		}
+	}
+
+	public static class SupportsListagg implements DialectFeatureCheck {
+		public boolean apply(Dialect dialect) {
+			// the CUBRID dialect does not register listagg()
+			return !isCUBRID( dialect );
+		}
+	}
+
+	public static class NoAutoQuotingEnabled implements DialectFeatureCheck {
+		public boolean apply(Dialect dialect) {
+			// the CUBRID dialect quotes the keywords it finds in names
+			return !isCUBRID( dialect );
+		}
+	}
+
+	/**
+	 * Whether the dialect is CUBRID's: the CUBRID CI of this branch tests the dialect of
+	 * cubrid-dialect, a port of {@link CUBRIDDialect} that is on the test runtime classpath only.
+	 */
+	public static boolean isCUBRID(Dialect dialect) {
+		dialect = DialectDelegateWrapper.extractRealDialect( dialect );
+		return dialect instanceof CUBRIDDialect
+				|| dialect.getClass().getName().equals( "org.cubrid.hibernate.dialect.CUBRIDDialect" );
 	}
 }

@@ -17,6 +17,7 @@ import org.hibernate.dialect.MySQLDialect;
 import org.hibernate.dialect.NationalizationSupport;
 import org.hibernate.dialect.PostgreSQLDialect;
 import org.hibernate.dialect.TiDBDialect;
+import org.hibernate.testing.orm.junit.DialectFeatureChecks;
 
 /**
  * Container class for different implementation of the {@link DialectCheck} interface.
@@ -311,6 +312,38 @@ abstract public class DialectChecks {
 		@Override
 		public boolean isMatch(Dialect dialect) {
 			return dialect.rowId("") != null;
+		}
+	}
+
+	public static class SupportsNestedJoinGroups implements DialectCheck {
+		public boolean isMatch(Dialect dialect) {
+			return new DialectFeatureChecks.SupportsNestedJoinGroups().apply( dialect );
+		}
+	}
+
+	public static class SupportsJdbcEscapes implements DialectCheck {
+		public boolean isMatch(Dialect dialect) {
+			return new DialectFeatureChecks.SupportsJdbcEscapes().apply( dialect );
+		}
+	}
+
+	public static class SupportsListagg implements DialectCheck {
+		public boolean isMatch(Dialect dialect) {
+			return new DialectFeatureChecks.SupportsListagg().apply( dialect );
+		}
+	}
+
+	public static class NoAutoQuotingEnabled implements DialectCheck {
+		public boolean isMatch(Dialect dialect) {
+			return new DialectFeatureChecks.NoAutoQuotingEnabled().apply( dialect );
+		}
+	}
+
+	public static class SupportsForeignKeyCheckOnLockedRow implements DialectCheck {
+		public boolean isMatch(Dialect dialect) {
+			// before 11.5, CUBRID checks a foreign key with a shared lock on the referenced row,
+			// which waits for the exclusive lock on that row until the lock timeout
+			return !( DialectFeatureChecks.isCUBRID( dialect ) && dialect.getVersion().isBefore( 11, 5 ) );
 		}
 	}
 }

@@ -330,28 +330,14 @@ public class CustomRunner extends BlockJUnit4ClassRunner {
 				);
 
 				if ( versionsMatch ) {
-					if ( effectiveSkipForDialect.matchSubTypes() ) {
-						if ( effectiveSkipForDialect.dialectClass().isInstance( dialect ) ) {
-							return buildIgnore( effectiveSkipForDialect );
-						}
-					}
-					else {
-						if ( effectiveSkipForDialect.dialectClass().equals( dialect.getClass() ) ) {
-							return buildIgnore( effectiveSkipForDialect );
-						}
+					if ( DialectFilterExtension.dialectMatches( effectiveSkipForDialect.dialectClass(), effectiveSkipForDialect.matchSubTypes(), dialect ) ) {
+						return buildIgnore( effectiveSkipForDialect );
 					}
 				}
 			}
 			else {
-				if ( effectiveSkipForDialect.matchSubTypes() ) {
-					if ( effectiveSkipForDialect.dialectClass().isInstance( dialect ) ) {
-						return buildIgnore( effectiveSkipForDialect );
-					}
-				}
-				else {
-					if ( effectiveSkipForDialect.dialectClass().equals( dialect.getClass() ) ) {
-						return buildIgnore( effectiveSkipForDialect );
-					}
+				if ( DialectFilterExtension.dialectMatches( effectiveSkipForDialect.dialectClass(), effectiveSkipForDialect.matchSubTypes(), dialect ) ) {
+					return buildIgnore( effectiveSkipForDialect );
 				}
 			}
 		}
