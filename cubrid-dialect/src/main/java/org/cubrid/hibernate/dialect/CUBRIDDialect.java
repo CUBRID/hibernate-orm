@@ -19,9 +19,9 @@ import org.hibernate.dialect.DmlTargetColumnQualifierSupport;
 import org.hibernate.dialect.FunctionalDependencyAnalysisSupport;
 import org.hibernate.dialect.FunctionalDependencyAnalysisSupportImpl;
 import org.hibernate.dialect.MySQLCastingJsonJdbcType;
+import org.hibernate.dialect.MySQLDialect;
 import org.hibernate.dialect.NationalizationSupport;
 import org.hibernate.dialect.NullOrdering;
-import org.hibernate.dialect.OracleDialect;
 import org.hibernate.dialect.TimeZoneSupport;
 import org.hibernate.dialect.VarcharUUIDJdbcType;
 import org.hibernate.dialect.aggregate.AggregateSupport;
@@ -564,16 +564,17 @@ public class CUBRIDDialect extends Dialect {
 		functionFactory.octetLength_pattern( "octet_length(?1)", "clob_length(?1)" );
 		functionFactory.bitLength_pattern( "bit_length(?1)", "clob_length(?1)*8" );
 		functionFactory.md5();
+		//to_char pads day and month names and rejects a DATE with time fields, so format with date_format
+		functionRegistry.register( "format", new CUBRIDFormatFunction( typeConfiguration ) );
 		//the native trunc() truncates dates only to day granularity, so emulate datetime truncation
-		//down to second by formatting via to_char and parsing back with to_datetime
-		functionFactory.format_toChar();
+		//down to second by formatting via date_format and parsing back with str_to_date
 		functionRegistry.register(
 				"trunc",
 				new TruncFunction(
 						"trunc(?1)",
 						"trunc(?1,?2)",
 						TruncFunction.DatetimeTrunc.FORMAT,
-						"to_datetime",
+						"str_to_date",
 						typeConfiguration
 				)
 		);
@@ -645,15 +646,18 @@ public class CUBRIDDialect extends Dialect {
 
 	@Override
 	public void appendDatetimeFormat(SqlAppender appender, String format) {
-		//CUBRID rejects the FM fill-mode modifier
+		//CUBRID's date_format() and time_format() take MySQL's specifiers, plus %TZH, %TZM and %TZR for zones
 		appender.appendSql(
-				OracleDialect.datetimeFormat( format, false, false )
-						.replace( "SSSSSS", "FF" )
-						.replace( "SSSSS", "FF" )
-						.replace( "SSSS", "FF" )
-						.replace( "SSS", "FF" )
-						.replace( "SS", "FF" )
-						.replace( "S", "FF" )
+				MySQLDialect.datetimeFormat( format )
+						.replace( "xxx", "%TZH:%TZM" )
+						.replace( "xx", "%TZH%TZM" )
+						.replace( "x", "%TZH" )
+						.replace( "ZZZ", "%TZH%TZM" )
+						.replace( "ZZ", "%TZH%TZM" )
+						.replace( "Z", "%TZH%TZM" )
+						.replace( "zzz", "%TZR" )
+						.replace( "zz", "%TZR" )
+						.replace( "z", "%TZR" )
 						.result()
 		);
 	}

@@ -58,6 +58,7 @@ Hibernate main의 `b4823696cea`(2026-12-15)를 기준으로 옮겼습니다. 6.6
 | `CUBRIDClobJdbcType` | main의 `CUBRIDDialect` 안에 있는 내부 클래스를 파일로 뺐습니다 |
 | `CUBRIDSequenceInformationExtractor` | main이 HHH-20747(2026-09-02)로 지우기 전의 `SequenceInformationExtractorCUBRIDDatabaseImpl`과 같은 내용입니다. main이 지금 쓰는 방식은 6.6에 없습니다 |
 | `CUBRIDDialectResolver`, `CUBRIDDialectSelector` | jar에만 있습니다. 설정 없이 CUBRID를 알아보고, 위의 두 설정 이름을 이 방언으로 연결합니다 |
+| `CUBRIDFormatFunction` | jar에만 있습니다. 아래 "main과 다른 점"의 format()에 씁니다 |
 
 옮기지 않은 것:
 
@@ -77,6 +78,11 @@ main과 다른 점(main에는 없고 jar에만 있는 코드):
   시간 제한에 걸려 끊기면 CUBRID가 이 오류를 냅니다. 바꾸지 않으면 일반 JDBC 예외가 되어, JPA가 트랜잭션
   전체를 롤백 전용으로 만듭니다. main의 방언에는 아직 없고, main에서는 이를 확인하는 `FollowOnLockingTest`가
   모든 DB에서 꺼져 있습니다.
+- format()을 `to_char` 대신 `date_format`으로, TIME 값은 `time_format`으로 만듭니다. `to_char`는 요일과 월
+  이름 뒤에 공백을 채우고(`Monday   `), DATE 값에 시각 형식을 쓰면 `Invalid format.` 오류를 냅니다. Java
+  패턴은 `date_format`의 `%` 지정자로 바꾸고, 시간대 오프셋과 지역은 `%TZH`, `%TZM`, `%TZR`로 바꿉니다. 같은
+  변환을 쓰는 trunc()는 잘라 낸 문자열을 `to_datetime` 대신 `str_to_date`로 되읽습니다. 요일 번호 `e`는
+  `%w`(일요일이 0)가 되어 Java의 값보다 1 작습니다. main은 format() 테스트 3개를 CUBRID에서 건너뜁니다.
 
 ## 빌드
 
