@@ -8,6 +8,7 @@ package org.hibernate.orm.test.query;
 
 import java.util.List;
 
+import org.hibernate.community.dialect.CUBRIDDialect;
 import org.hibernate.dialect.TiDBDialect;
 
 import org.hibernate.testing.orm.junit.DomainModel;
@@ -67,6 +68,7 @@ public class CorrelatedListJoinInSubqueryTest {
 	}
 
 	@Test
+	@SkipForDialect(dialectClass = CUBRIDDialect.class, reason = "CUBRID cannot use a subquery in a join condition")
 	public void testEntityJoin(SessionFactoryScope scope) {
 		scope.inTransaction( session -> {
 			final List<Tuple> resultList = session.createQuery(

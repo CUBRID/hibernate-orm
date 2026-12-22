@@ -8,6 +8,7 @@ package org.hibernate.orm.test.hql;
 
 import java.util.List;
 
+import org.hibernate.community.dialect.CUBRIDDialect;
 import org.hibernate.dialect.CockroachDialect;
 import org.hibernate.query.criteria.HibernateCriteriaBuilder;
 import org.hibernate.query.criteria.JpaCriteriaQuery;
@@ -75,6 +76,7 @@ public class InferenceTest extends BaseCoreFunctionalTestCase {
 
     @Test
     @JiraKey("HHH-17386")
+    @SkipForDialect(dialectClass = CUBRIDDialect.class, reason = "CUBRID cannot use a subquery in a join condition")
     public void testInferenceSourceResetForOnClause() {
         doInHibernate( this::sessionFactory, session -> {
             session.createQuery( "from Person p where p in (select p2 from Person p2 join Person p3 on exists (select 1 from Person p4))", Person.class )

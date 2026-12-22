@@ -24,6 +24,8 @@ import org.hibernate.annotations.SQLJoinTableRestriction;
 import org.hibernate.annotations.SQLRestriction;
 import org.hibernate.cfg.AvailableSettings;
 
+import org.hibernate.testing.DialectChecks;
+import org.hibernate.testing.RequiresDialectFeature;
 import org.hibernate.testing.TestForIssue;
 import org.hibernate.testing.junit4.BaseNonConfigCoreFunctionalTestCase;
 import org.junit.Test;
@@ -53,6 +55,7 @@ public class EagerToManyWhereDontUseClassWhereTest extends BaseNonConfigCoreFunc
 
 	@Test
 	@TestForIssue( jiraKey = "HHH-13011" )
+	@RequiresDialectFeature(DialectChecks.SupportsNestedJoinGroups.class)
 	public void testAssociatedWhereClause() {
 
 		Product product = new Product();

@@ -21,6 +21,7 @@ import org.hibernate.type.descriptor.jdbc.VarbinaryJdbcType;
 import org.hibernate.type.descriptor.jdbc.spi.JdbcTypeRegistry;
 
 import org.hibernate.testing.orm.junit.BaseSessionFactoryFunctionalTest;
+import org.hibernate.testing.orm.junit.DialectFeatureChecks;
 import org.hibernate.testing.orm.junit.SkipForDialect;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -76,6 +77,12 @@ public class TypeOverrideTest extends BaseSessionFactoryFunctionalTest {
 		else if ( AbstractHANADialect.class.isInstance( dialect ) ) {
 			Assertions.assertInstanceOf(
 					AbstractHANADialect.HANABlobType.class,
+					jdbcTypeRegistry.getDescriptor( Types.BLOB )
+			);
+		}
+		else if ( DialectFeatureChecks.isCUBRID( dialect ) ) {
+			assertSame(
+					BlobJdbcType.MATERIALIZED,
 					jdbcTypeRegistry.getDescriptor( Types.BLOB )
 			);
 		}

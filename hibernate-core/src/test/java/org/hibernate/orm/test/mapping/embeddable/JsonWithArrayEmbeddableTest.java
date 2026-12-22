@@ -103,6 +103,7 @@ public class JsonWithArrayEmbeddableTest {
 	}
 
 	@Test
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsStructuralArrays.class)
 	public void testFetch(SessionFactoryScope scope) {
 		scope.inSession(
 				entityManager -> {
@@ -127,6 +128,7 @@ public class JsonWithArrayEmbeddableTest {
 	}
 
 	@Test
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsStructuralArrays.class)
 	public void testDomainResult(SessionFactoryScope scope) {
 		scope.inSession(
 				entityManager -> {
@@ -138,6 +140,7 @@ public class JsonWithArrayEmbeddableTest {
 	}
 
 	@Test
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsStructuralArrays.class)
 	public void testSelectionItems(SessionFactoryScope scope) {
 		scope.inSession(
 				entityManager -> {
@@ -227,6 +230,7 @@ public class JsonWithArrayEmbeddableTest {
 
 	@Test
 	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsJsonComponentUpdate.class)
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsStructuralArrays.class)
 	public void testUpdateAggregateMember(SessionFactoryScope scope) {
 		scope.inTransaction(
 				entityManager -> {
@@ -240,6 +244,7 @@ public class JsonWithArrayEmbeddableTest {
 
 	@Test
 	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsJsonComponentUpdate.class)
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsStructuralArrays.class)
 	public void testUpdateMultipleAggregateMembers(SessionFactoryScope scope) {
 		scope.inTransaction(
 				entityManager -> {
@@ -255,6 +260,7 @@ public class JsonWithArrayEmbeddableTest {
 	@Test
 	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsJsonComponentUpdate.class)
 	@SkipForDialect( dialectClass = OracleDialect.class, reason = "External driver fix required")
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsStructuralArrays.class)
 	public void testUpdateAllAggregateMembers(SessionFactoryScope scope) {
 		scope.inTransaction(
 				entityManager -> {

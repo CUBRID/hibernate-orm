@@ -9,6 +9,7 @@ package org.hibernate.orm.test.schemaupdate.idbag;
 import java.io.File;
 import java.nio.file.Files;
 import java.util.EnumSet;
+import java.util.Locale;
 
 import org.hibernate.boot.MetadataSources;
 import org.hibernate.boot.registry.StandardServiceRegistry;
@@ -58,7 +59,12 @@ public class IdBagSequenceTest extends BaseUnitTestCase {
 					.execute( EnumSet.of( TargetType.SCRIPT ), metadata );
 
 			String fileContent = new String( Files.readAllBytes( output.toPath() ) );
-			assertThat( fileContent.toLowerCase().contains( "create sequence seq_child_id" ), is( true ) );
+			final String createSequence = metadata.getDatabase().getDialect().getSequenceSupport()
+					.getCreateSequenceString( "seq_child_id" )
+					.toUpperCase( Locale.ROOT );
+			// dialects append different options after the name
+			final String upToName = createSequence.substring( 0, createSequence.indexOf( "SEQ_CHILD_ID" ) + "SEQ_CHILD_ID".length() );
+			assertThat( fileContent.toUpperCase( Locale.ROOT ).contains( upToName ), is( true ) );
 		}
 		finally {
 			StandardServiceRegistryBuilder.destroy( ssr );

@@ -16,6 +16,8 @@ import org.hibernate.dialect.DerbyDialect;
 import org.hibernate.query.Query;
 
 import org.hibernate.testing.TestForIssue;
+import org.hibernate.testing.orm.junit.DialectFeatureChecks;
+import org.hibernate.testing.orm.junit.RequiresDialectFeature;
 import org.hibernate.testing.orm.junit.SkipForDialect;
 import org.hibernate.testing.orm.junit.DomainModel;
 import org.hibernate.testing.orm.junit.SessionFactory;
@@ -76,6 +78,7 @@ public class WithClauseTest {
 	}
 
 	@Test
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsNestedJoinGroups.class)
 	public void testWithClause(SessionFactoryScope scope) {
 		scope.inTransaction(
 				(session) -> {
@@ -111,6 +114,7 @@ public class WithClauseTest {
 	}
 
 	@Test
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsNestedJoinGroups.class)
 	public void testWithClauseWithImplicitJoin(SessionFactoryScope scope) {
 		scope.inTransaction(
 				(session) -> {
@@ -162,6 +166,7 @@ public class WithClauseTest {
 
 	@Test
 	@TestForIssue(jiraKey = "HHH-9329")
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsNestedJoinGroups.class)
 	public void testWithClauseAsSubquery(SessionFactoryScope scope) {
 		scope.inTransaction(
 				(session) -> {
@@ -176,6 +181,7 @@ public class WithClauseTest {
 
 	@Test
 	@TestForIssue(jiraKey = "HHH-11230")
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsNestedJoinGroups.class)
 	public void testWithClauseAsSubqueryWithEqualOperator(SessionFactoryScope scope) {
 		scope.inTransaction(
 				(session) -> {

@@ -21,6 +21,8 @@ import org.hibernate.community.dialect.InformixDialect;
 import org.hibernate.dialect.DB2Dialect;
 import org.hibernate.dialect.DerbyDialect;
 import org.hibernate.orm.test.jpa.BaseEntityManagerFunctionalTestCase;
+import org.hibernate.testing.DialectChecks;
+import org.hibernate.testing.RequiresDialectFeature;
 import org.hibernate.testing.SkipForDialect;
 import org.hibernate.tool.schema.spi.SchemaManagementException;
 import org.junit.Test;
@@ -63,6 +65,7 @@ public class SchemaMigratorHaltOnErrorTest extends BaseEntityManagerFunctionalTe
 	}
 
 	@Test
+	@RequiresDialectFeature(DialectChecks.NoAutoQuotingEnabled.class)
 	public void testHaltOnError() {
 	}
 

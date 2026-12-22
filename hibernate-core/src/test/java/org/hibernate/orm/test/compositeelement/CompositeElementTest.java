@@ -13,6 +13,8 @@ import org.hibernate.mapping.Collection;
 import org.hibernate.mapping.Component;
 import org.hibernate.mapping.Formula;
 
+import org.hibernate.testing.DialectChecks;
+import org.hibernate.testing.RequiresDialectFeature;
 import org.hibernate.testing.junit4.BaseNonConfigCoreFunctionalTestCase;
 import org.junit.Test;
 
@@ -52,6 +54,7 @@ public class CompositeElementTest extends BaseNonConfigCoreFunctionalTestCase {
 	}
 
 	@Test
+	@RequiresDialectFeature(DialectChecks.SupportsJdbcEscapes.class)
 	public void testHandSQL() {
 		Session s = openSession();
 		Transaction t = s.beginTransaction();

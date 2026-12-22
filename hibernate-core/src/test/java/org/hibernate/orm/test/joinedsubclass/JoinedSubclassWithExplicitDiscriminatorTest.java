@@ -52,14 +52,14 @@ public class JoinedSubclassWithExplicitDiscriminatorTest {
 		assertNotNull( p );
 		final JoinedSubclassEntityPersister dogPersister = assertTyping( JoinedSubclassEntityPersister.class, p );
 		assertEquals( "string", dogPersister.getDiscriminatorType().getName() );
-		assertEquals( "type", dogPersister.getDiscriminatorColumnName() );
+		assertEquals( "animal_type", dogPersister.getDiscriminatorColumnName() );
 		assertEquals( "dog", dogPersister.getDiscriminatorValue() );
 
         p = scope.getSessionFactory().getMappingMetamodel().getEntityDescriptor(Cat.class.getName());
 		assertNotNull( p );
 		final JoinedSubclassEntityPersister catPersister = assertTyping( JoinedSubclassEntityPersister.class, p );
 		assertEquals( "string", catPersister.getDiscriminatorType().getName() );
-		assertEquals( "type", catPersister.getDiscriminatorColumnName() );
+		assertEquals( "animal_type", catPersister.getDiscriminatorColumnName() );
 		assertEquals( "cat", catPersister.getDiscriminatorValue() );
 	}
 
@@ -101,7 +101,8 @@ public class JoinedSubclassWithExplicitDiscriminatorTest {
 	@Entity(name = "Animal")
 	@Table(name = "animal")
 	@Inheritance(strategy = InheritanceType.JOINED)
-	@DiscriminatorColumn(name = "type", discriminatorType = DiscriminatorType.STRING)
+	// Use a non-keyword name so the discriminator mapping is portable across dialects.
+	@DiscriminatorColumn(name = "animal_type", discriminatorType = DiscriminatorType.STRING)
 	@DiscriminatorValue(value = "???animal???")
 	public static abstract class Animal {
 		@Id

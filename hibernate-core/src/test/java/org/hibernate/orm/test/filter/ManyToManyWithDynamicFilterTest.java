@@ -23,7 +23,9 @@ import org.hibernate.annotations.FilterDef;
 import org.hibernate.internal.util.collections.CollectionHelper;
 
 import org.hibernate.testing.TestForIssue;
+import org.hibernate.testing.orm.junit.DialectFeatureChecks;
 import org.hibernate.testing.orm.junit.DomainModel;
+import org.hibernate.testing.orm.junit.RequiresDialectFeature;
 import org.hibernate.testing.orm.junit.SessionFactory;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
 import org.junit.jupiter.api.AfterEach;
@@ -70,6 +72,7 @@ public class ManyToManyWithDynamicFilterTest {
 
 	@Test
 	@TestForIssue(jiraKey = "HHH-11410")
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsNestedJoinGroups.class)
 	void testManyToManyCollectionWithActiveFilterOnJoin(SessionFactoryScope scope) {
 		scope.inTransaction( session -> {
 			session.enableFilter( "activeUserFilter" );

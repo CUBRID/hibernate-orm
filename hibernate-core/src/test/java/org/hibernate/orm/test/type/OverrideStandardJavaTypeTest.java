@@ -74,12 +74,14 @@ public class OverrideStandardJavaTypeTest {
 					return entity.id;
 				}
 		);
+		final String quotedLanguage = scope.getSessionFactory().getJdbcServices().getDialect()
+				.toQuotedIdentifier( "language" );
 		scope.inSession(
 				session ->
 						assertEquals(
 								"en-Latn",
 								session.createNativeQuery(
-												"select language from locale_as_language_tag where id=:id", String.class )
+												"select " + quotedLanguage + " from locale_as_language_tag where id=:id", String.class )
 										.setParameter( "id", id )
 										.getSingleResult()
 						)

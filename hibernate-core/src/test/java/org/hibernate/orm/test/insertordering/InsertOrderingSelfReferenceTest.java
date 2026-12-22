@@ -74,8 +74,8 @@ public class InsertOrderingSelfReferenceTest extends BaseInsertOrderingTest {
 
 		verifyContainsBatches(
 				new Batch( "insert into Placeholder (name,id) values (?,?)", 2 ),
-				new Batch( "insert into Parameter (name,parent_id,TYPE,id) values (?,?," + literal( "INPUT" ) + ",?)" ),
-				new Batch( "insert into Parameter (name,parent_id,TYPE,id) values (?,?," + literal( "OUTPUT" ) + ",?)", 3 )
+				new Batch( "insert into Parameter (name,parent_id,PARAMETER_TYPE,id) values (?,?," + literal( "INPUT" ) + ",?)" ),
+				new Batch( "insert into Parameter (name,parent_id,PARAMETER_TYPE,id) values (?,?," + literal( "OUTPUT" ) + ",?)", 3 )
 		);
 	}
 
@@ -93,7 +93,9 @@ public class InsertOrderingSelfReferenceTest extends BaseInsertOrderingTest {
 	}
 
 	@Entity(name = "Parameter")
-	@DiscriminatorColumn(name = "TYPE")
+	// This test is about insert ordering, not identifier quoting. Keep the discriminator
+	// column non-reserved because @SQLRestriction repeats it as raw SQL.
+	@DiscriminatorColumn(name = "PARAMETER_TYPE")
 	@Inheritance(strategy = InheritanceType.SINGLE_TABLE)
 	static abstract class Parameter extends AbstractEntity {
 		String name;
@@ -108,7 +110,7 @@ public class InsertOrderingSelfReferenceTest extends BaseInsertOrderingTest {
 
 		@OneToMany(cascade = CascadeType.ALL, orphanRemoval = true, mappedBy = "parent")
 		@SortNatural
-		@SQLRestriction("TYPE = 'INPUT'")
+		@SQLRestriction("PARAMETER_TYPE = 'INPUT'")
 		@Fetch(FetchMode.SUBSELECT)
 		List<InputParameter> children = new ArrayList<>();
 	}
@@ -122,7 +124,7 @@ public class InsertOrderingSelfReferenceTest extends BaseInsertOrderingTest {
 
 		@OneToMany(cascade = CascadeType.ALL, orphanRemoval = true, mappedBy = "parent")
 		@SortNatural
-		@SQLRestriction("TYPE = 'OUTPUT'")
+		@SQLRestriction("PARAMETER_TYPE = 'OUTPUT'")
 		@Fetch(FetchMode.SUBSELECT)
 		@Cache(usage = CacheConcurrencyStrategy.READ_WRITE)
 		List<OutputParameter> children = new ArrayList<>();

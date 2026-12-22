@@ -7,6 +7,7 @@
 package org.hibernate.orm.test.sql;
 
 
+import org.hibernate.community.dialect.CUBRIDDialect;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.sql.Template;
 
@@ -14,6 +15,7 @@ import org.hibernate.testing.orm.junit.DomainModel;
 import org.hibernate.testing.orm.junit.JiraKey;
 import org.hibernate.testing.orm.junit.SessionFactory;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
+import org.hibernate.testing.orm.junit.SkipForDialect;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -24,6 +26,7 @@ public class TemplateTest {
 
 	@Test
 	@JiraKey("HHH-18256")
+	@SkipForDialect(dialectClass = CUBRIDDialect.class, reason = "CUBRID reserves 'zone', so Template treats it as a keyword instead of the column reference this test expects")
 	public void templateLiterals(SessionFactoryScope scope) {
 		SessionFactoryImplementor factory = scope.getSessionFactory();
 		assertWhereStringTemplate( "N'a'", factory );

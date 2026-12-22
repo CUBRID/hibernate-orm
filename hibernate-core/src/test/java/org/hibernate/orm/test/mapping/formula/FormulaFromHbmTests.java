@@ -16,8 +16,10 @@ import org.hibernate.mapping.Property;
 import org.hibernate.mapping.Selectable;
 import org.hibernate.type.descriptor.jdbc.spi.JdbcTypeRegistry;
 
+import org.hibernate.testing.orm.junit.DialectFeatureChecks;
 import org.hibernate.testing.orm.junit.DomainModel;
 import org.hibernate.testing.orm.junit.DomainModelScope;
+import org.hibernate.testing.orm.junit.RequiresDialectFeature;
 import org.hibernate.testing.orm.junit.SessionFactory;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
 import org.hibernate.testing.orm.junit.SkipForDialect;
@@ -67,6 +69,7 @@ public class FormulaFromHbmTests {
 	@Test
 	@SkipForDialect(dialectClass = SybaseASEDialect.class, reason = "Sybase has no trim function which is used in the mapping", matchSubTypes = true)
 	@SkipForDialect(dialectClass = MySQLDialect.class, reason = "The MySQL JDBC driver doesn't support the JDBC escape for the concat function which is used in the mapping", matchSubTypes = true)
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsJdbcEscapes.class)
 	public void testBasicHqlUse(SessionFactoryScope scope) {
 		scope.inTransaction(
 				(session) -> session.createQuery( "from EntityOfFormulas" ).list()

@@ -816,6 +816,7 @@ public class DynamicFilterTest extends BaseNonConfigCoreFunctionalTestCase {
 	}
 
 	@Test
+	@RequiresDialectFeature(DialectChecks.SupportsNestedJoinGroups.class)
 	public void testManyToManyFilterOnLoad() {
 		inSession(
 				session -> {

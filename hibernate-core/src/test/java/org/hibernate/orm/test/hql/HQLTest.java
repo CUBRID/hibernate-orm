@@ -1525,6 +1525,7 @@ public class HQLTest extends BaseEntityManagerFunctionalTestCase {
 	@SkipForDialect(dialectClass = SybaseASEDialect.class)
 	@SkipForDialect(dialectClass = FirebirdDialect.class, reason = "order by not supported in list")
 	@SkipForDialect(dialectClass = InformixDialect.class)
+	@RequiresDialectFeature(DialectChecks.SupportsListagg.class)
 	public void test_hql_aggregate_functions_within_group_example() {
 		doInJPA(this::entityManagerFactory, entityManager -> {
 			//tag::hql-aggregate-functions-within-group-example[]

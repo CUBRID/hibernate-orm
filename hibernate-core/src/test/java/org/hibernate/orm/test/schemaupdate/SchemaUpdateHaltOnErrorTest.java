@@ -24,6 +24,8 @@ import org.hibernate.community.dialect.AltibaseDialect;
 import org.hibernate.community.dialect.FirebirdDialect;
 import org.hibernate.community.dialect.InformixDialect;
 import org.hibernate.dialect.DB2Dialect;
+import org.hibernate.testing.DialectChecks;
+import org.hibernate.testing.RequiresDialectFeature;
 import org.hibernate.testing.SkipForDialect;
 import org.hibernate.testing.junit4.CustomRunner;
 import org.hibernate.testing.util.ServiceRegistryUtil;
@@ -70,6 +72,7 @@ public class SchemaUpdateHaltOnErrorTest {
 	}
 
 	@Test
+	@RequiresDialectFeature(DialectChecks.NoAutoQuotingEnabled.class)
 	public void testHaltOnError() {
 		try {
 			new SchemaUpdate().setHaltOnError( true )

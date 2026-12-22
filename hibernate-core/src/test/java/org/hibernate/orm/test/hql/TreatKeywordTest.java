@@ -8,11 +8,13 @@ package org.hibernate.orm.test.hql;
 
 import java.util.List;
 
+import org.hibernate.community.dialect.CUBRIDDialect;
 import org.hibernate.query.Query;
 import org.hibernate.Session;
 
 import org.hibernate.testing.TestForIssue;
 import org.hibernate.testing.junit4.BaseCoreFunctionalTestCase;
+import org.hibernate.testing.orm.junit.SkipForDialect;
 import org.junit.Test;
 
 import static junit.framework.TestCase.assertEquals;
@@ -38,6 +40,7 @@ public class TreatKeywordTest extends BaseCoreFunctionalTestCase {
 
 	@Test
 	@TestForIssue( jiraKey = "HHH-9342" )
+	@SkipForDialect(dialectClass = CUBRIDDialect.class, majorVersion = 10, reason = "CUBRID 10.2 cannot plan the joined-inheritance outer-join tree rendered for 'member of treat(...)' (Outer join query optimization failed)")
 	public void memberOfTreatTest() {
 		// prepare test data
 		Session s = openSession();

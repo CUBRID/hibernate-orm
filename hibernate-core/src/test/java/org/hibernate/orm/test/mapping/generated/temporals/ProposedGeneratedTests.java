@@ -12,6 +12,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 
 import org.hibernate.HibernateError;
+import org.hibernate.community.dialect.CUBRIDDialect;
 import org.hibernate.dialect.SybaseASEDialect;
 import org.hibernate.tuple.GenerationTiming;
 
@@ -34,6 +35,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SessionFactory
 @RequiresDialectFeature(feature = DialectFeatureChecks.CurrentTimestampHasMicrosecondPrecision.class, comment = "Without this, we might not see an update to the timestamp")
 @SkipForDialect( dialectClass = SybaseASEDialect.class, matchSubTypes = true, reason = "CURRENT_TIMESTAMP not supported in insert/update in Sybase ASE. Also see https://groups.google.com/g/comp.databases.sybase/c/j-RxPnF3img" )
+@SkipForDialect(dialectClass = CUBRIDDialect.class, reason = "CURRENT_TIMESTAMP has second precision")
 public class ProposedGeneratedTests {
 	@Test
 	public void test(SessionFactoryScope scope) throws InterruptedException {

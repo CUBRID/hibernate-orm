@@ -12,6 +12,7 @@ import java.sql.Types;
 import java.time.Instant;
 import java.util.List;
 
+import org.hibernate.community.dialect.CUBRIDDialect;
 import org.hibernate.dialect.DB2Dialect;
 import org.hibernate.dialect.DerbyDialect;
 import org.hibernate.dialect.OracleDialect;
@@ -32,6 +33,7 @@ import org.hibernate.testing.orm.junit.DomainModel;
 import org.hibernate.testing.orm.junit.JiraKey;
 import org.hibernate.testing.orm.junit.SessionFactory;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
+import org.hibernate.testing.orm.junit.SkipForDialect;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -82,6 +84,7 @@ public class NativeQueryResultBuilderTests {
 	}
 
 	@Test
+	@SkipForDialect(dialectClass = CUBRIDDialect.class, majorVersion = 10, reason = "CUBRID returns count() as an int before 11.2, so the implicit native query result type is Integer instead of Long")
 	public void fullyImplicitTest2(SessionFactoryScope scope) {
 		scope.inTransaction(
 				session -> {
@@ -286,7 +289,7 @@ public class NativeQueryResultBuilderTests {
 	public void testNativeQueryWithResultClass(SessionFactoryScope scope) {
 		scope.inTransaction(
 				session -> {
-					final String sql = "select data, id from BasicEntity";
+					final String sql = "select be.data, be.id from BasicEntity be";
 					final NativeQueryImplementor<?> query = session.createNativeQuery( sql, BasicEntity.class );
 
 					final List<?> results = query.list();

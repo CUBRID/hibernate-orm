@@ -8,6 +8,8 @@ package org.hibernate.orm.test.query.hql;
 
 import org.hibernate.Session;
 import org.hibernate.Transaction;
+import org.hibernate.testing.DialectChecks;
+import org.hibernate.testing.RequiresDialectFeature;
 import org.hibernate.testing.TestForIssue;
 import org.hibernate.testing.junit4.BaseCoreFunctionalTestCase;
 import org.junit.Test;
@@ -45,6 +47,7 @@ public class WithClauseJoinRewriteTest extends BaseCoreFunctionalTestCase {
 
     @Test
     @TestForIssue(jiraKey = "HHH-11230")
+    @RequiresDialectFeature(DialectChecks.SupportsNestedJoinGroups.class)
     public void testInheritanceReAliasing() {
         Session s = openSession();
         Transaction tx = s.beginTransaction();
