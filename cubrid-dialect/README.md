@@ -11,8 +11,9 @@ CUBRID가 Hibernate main(8.1)에 넣은 수정이 하나도 없습니다. 이 ja
 ## 이 브랜치
 
 `6.6.12-cubrid`는 Hibernate 6.6.12 태그에 CUBRID용 커밋을 얹은 브랜치입니다. 6.6.12는 eGovFrame 5.0.x(최신
-정식 5.0.2)가 쓰는 버전입니다. eGovFrame 5.1.0-Beta-2는 6.6.58을 씁니다. Hibernate 본체와 테스트는 6.6.12
-그대로이므로, 테스트 결과가 바뀌면 원인은 CUBRID 엔진, JDBC 드라이버, 이 jar 중 하나입니다.
+정식 5.0.2)가 쓰는 버전입니다. eGovFrame 5.1.0-Beta-2는 6.6.58을 씁니다. Hibernate 본체는 6.6.12 그대로이고,
+테스트는 CUBRID가 할 수 없는 기능을 쓰는 것만 건너뛰거나 main처럼 고쳤습니다(아래 "테스트에서 바꾼 것"). 그래서
+테스트 결과가 바뀌면 원인은 CUBRID 엔진, JDBC 드라이버, 이 jar 중 하나입니다.
 
 | 커밋 내용 | 파일 |
 |---|---|
@@ -21,6 +22,7 @@ CUBRID가 Hibernate main(8.1)에 넣은 수정이 하나도 없습니다. 이 ja
 | 컨테이너 도구. 6.6.12의 `docker_db.sh`는 podman이 있으면 podman을 먼저 씁니다. GitHub 러너에는 둘 다 있어서 CI의 `docker` 명령이 컨테이너를 찾지 못하므로, 업스트림이 docker를 먼저 쓰도록 바꾼 커밋을 가져왔습니다 | `docker_db.sh` |
 | CUBRID DB 프로필, 컨테이너, 드라이버 | `gradle/databases.gradle`, `docker_db.sh`, `settings.gradle`, `gradle/java-module.gradle` |
 | 테스트용 연결 풀: 테스트가 기본 시간대를 바꾸면 연결을 새로 엽니다. 그대로 두면 이전 시간대로 연 연결 때문에 날짜, 시간 테스트가 무더기로 실패합니다 | `hibernate-testing/.../SharedDriverManagerConnectionProviderImpl.java` |
+| 테스트의 gate와 skip, main에서 옮긴 테스트 수정(아래 "테스트에서 바꾼 것") | `hibernate-testing/`, `hibernate-core/src/test/` |
 | jar와 샘플 앱 | `cubrid-dialect/` |
 | CI | `.github/workflows/cubrid-ci.yml`, `.github/cubrid-ci/` |
 
@@ -123,6 +125,78 @@ cubrid-dialect/samples/run.sh                     # 샘플 앱. publishToMavenLo
 4. 이 README의 기준 커밋을 바꿉니다.
 5. push하면 CI가 Hibernate 테스트와 샘플 앱을 돌리고, 직전 매일 실행과 비교한 결과를 보여 줍니다.
 
+## 테스트에서 바꾼 것
+
+CUBRID가 할 수 없는 기능을 쓰는 테스트와, 다른 DB의 동작이나 SQL 문장을 기대하는 테스트는 건너뜁니다. 이유는
+그 테스트가 6.6.12에서 낸 실패 메시지로 확인했습니다. main이 같은 테스트를 고쳤으면 건너뛰지 않고 그 수정을
+옮겼습니다. JDBC 드라이버의 결함, Hibernate 6.6 본체의 결함, `EnumArrayTest`(CAS의 결함)는 고칠 곳이 따로
+있으므로 건너뛰지 않고 실패로 남깁니다.
+
+### 방언을 알아보는 법
+
+6.6.12의 테스트 도구는 방언을 클래스로 가립니다. CI가 쓰는 이 jar의 `org.cubrid.hibernate.dialect.CUBRIDDialect`는
+6.6의 `CUBRIDDialect`를 상속하지 않으므로, 그대로는 CUBRID용 skip이 이 방언에 맞지 않습니다. 그래서
+`hibernate-testing`을 고쳤습니다.
+
+- `DialectFeatureChecks.isCUBRID()`: 6.6의 방언과 이 jar의 방언을 모두 CUBRID로 봅니다. 아래 gate는 모두 이것으로
+  판단합니다.
+- `@SkipForDialect(dialectClass = CUBRIDDialect.class)`가 이 jar의 방언에도 맞습니다. JUnit 5는
+  `DialectFilterExtension`, JUnit 4는 `CustomRunner`가 처리합니다.
+
+6.6.12의 테스트에는 원래 CUBRID용 skip이 없으므로, 이 변경은 아래 표의 테스트에만 영향을 줍니다.
+
+### 건너뛰는 테스트
+
+기능 gate(`@RequiresDialectFeature`)를 먼저 쓰고, 기능으로 묶기 어려운 것만 skip(`@SkipForDialect`)을 씁니다.
+gate는 JUnit 5용이 `DialectFeatureChecks`, JUnit 4용이 `DialectChecks`에 있습니다.
+
+| 이유 | 처리 | 테스트 |
+|---|---|---|
+| FULL OUTER JOIN이 없음 | gate `SupportsFullJoin`(6.6.12에 있던 gate에 CUBRID를 더함) | 이 gate가 붙은 14개 |
+| 괄호로 묶은 조인을 조인의 오른쪽에 둘 수 없음 | gate `SupportsNestedJoinGroups` | `WithClauseTest` 4개, `where` 패키지의 `EagerToManyWhere*` 7개 등 24개 |
+| 조인 조건(ON)에 서브쿼리를 쓸 수 없음 | skip | `OuterJoinTest` 3개, `CorrelatedListJoinInSubqueryTest`, `JoinSubqueryTest`, `InferenceTest` 각 1개 |
+| 윈도 함수에 ROWS, RANGE 프레임 절이 없음 | gate `SupportsWindowFrames` | `CriteriaWindowFunctionTest` 2개, `WindowFunctionTest` 1개 |
+| JDBC escape(`{fn ...}`)를 처리하지 않음 | gate `SupportsJdbcEscapes` | `ManyToOneWithFormulaTest`, `FormulaFromHbmTests`, `CompositeElementTest` 각 1개 |
+| datetime의 소수 초는 늘 밀리초 3자리(0자리로 줄이거나 6자리 이상으로 늘릴 수 없음) | gate `SupportsTimestampPrecision0`, `SupportsMicroSecondPrecision` | `FractionalSecondsTests`, `JavaTimeFractionalSecondsTests`의 `testUsage0`, `testUsage9` |
+| `CURRENT_TIMESTAMP`가 초 단위 | skip(클래스) | `MultipleGeneratedValuesTests`, `ProposedGeneratedTests` |
+| 배열 타입이 없어 JSON에 담긴 배열을 다루지 못함 | gate `SupportsStructuralArrays` | `JsonWithArrayEmbeddableTest` 6개 |
+| 생성 열(generated column)이 없음 | skip(클래스) | `GeneratedAlwaysTest` |
+| boolean 타입이 없고 tinyint는 smallint와 같으며, numeric과 decimal의 정밀도는 38까지 | skip | `NativeQueryResultTypeAutoDiscoveryTest` 5개 |
+| CUBRID에 `datediff`가 따로 있어 `datediff(unit, x, y)` 형태를 쓸 수 없음 | skip | `FunctionTests#testDateAddDiffFunctions` |
+| 방언이 `listagg`를 등록하지 않음 | gate `SupportsListagg` | `HQLTest` 1개 |
+| `zone`이 CUBRID 예약어라 `Template`이 열 이름으로 보지 않음 | skip | `TemplateTest#templateLiterals` |
+| 방언이 예약어 이름을 따옴표로 감싸므로, 예약어 이름으로 일부러 실패시키는 DDL이 성공함 | gate `NoAutoQuotingEnabled` | `SchemaMigratorHaltOnErrorTest`, `SchemaUpdateHaltOnErrorTest` |
+| blob 열에 NOT NULL을 걸 수 없음 | skip | `InterfaceProxyTest` |
+| boolean 매개변수를 문자열 열과 정수 열에 오류 없이 바꿔 넣음(테스트는 오류를 기대) | skip | `FilterParameterTests` 2개 |
+| 11.5 전에는 외래 키를 검사할 때 참조하는 행에 공유 잠금을 걸려 해서, 그 행을 배타 잠금으로 잡은 다른 트랜잭션을 기다리다 시간 초과 | gate `SupportsForeignKeyCheckOnLockedRow`(11.5 전에만) | `LockTest` 2개 |
+| 10.2에서만: `count()`의 결과가 int(11.2부터 bigint) | skip(`majorVersion = 10`) | `NativeQueryResultBuilderTests#fullyImplicitTest2` |
+| 10.2에서만: `member of treat(...)`가 만드는 외부 조인을 최적화하지 못함 | skip(`majorVersion = 10`) | `TreatKeywordTest#memberOfTreatTest` |
+
+### main에서 옮긴 테스트 수정
+
+| 테스트 | 수정 | main |
+|---|---|---|
+| `BulkManipulationTest`(`legacy/Multi.hbm.xml`) | 테이블 이름 `rootclass`가 CUBRID 시스템 테이블 이름과 같아 만들 수 없으므로 `root_class`로 바꿈 | HHH-20885 |
+| `IdBagSequenceTest` | CUBRID는 `create serial`을 쓰므로, 기대하는 문장을 방언의 시퀀스 생성 문장에서 만듦 | HHH-20885 |
+| `TypeOverrideTest` | CUBRID 방언이 쓰는 BLOB 타입(`MATERIALIZED`)을 기대값에 더함 | HHH-20885 |
+| `NativeQueryResultBuilderTests#testNativeQueryWithResultClass` | `data`가 CUBRID 예약어라 네이티브 SQL의 열을 별칭으로 한정함(`be.data`) | HHH-20885 |
+| `OverrideStandardJavaTypeTest` | `language`가 CUBRID 예약어라 네이티브 SQL의 열 이름을 방언으로 따옴표 처리함 | HHH-19506 |
+| `InsertOrderingSelfReferenceTest`, `JoinedSubclassWithExplicitDiscriminatorTest` | 구분 열 이름이 예약어 `type`이라 방언이 따옴표로 감싸서 기대한 SQL이나 이름과 달라지므로, 예약어가 아닌 이름으로 바꿈 | HHH-20538 |
+| `JavaTimeJdbcTypeTests`, `GlobalJavaTimeJdbcTypeTests`의 `testLocalTime` | time에 소수 초가 없으므로 시작 값을 초 단위로 맞춤 | HHH-17576 |
+| `JsonEmbeddableTest`, `NestedJsonEmbeddableTest`(`EmbeddableAggregate`) | CUBRID는 밀리초까지 저장하므로 테스트 값의 소수 초를 1마이크로초에서 3밀리초로 바꿈 | HHH-18801 |
+| `MergeRecordEmbeddedIdTest`, `RecordIdClassTest` | 서로 참조하는 행을 `delete` 한 문장으로 지우면 CUBRID는 행마다 외래 키를 검사해 실패하므로, 정리를 truncate로 바꿈 | `19893b89d76` |
+
+### main과 다르게 한 것
+
+- 조인 조건의 서브쿼리와 `CURRENT_TIMESTAMP`: main은 gate(`SupportsSubqueryInOnClause`,
+  `CurrentTimestampHasMicrosecondPrecision`)로 건너뜁니다. 6.6.12에서는 같은 gate를 단 테스트 가운데 CUBRID에서
+  통과하는 것이 44개 있어서, gate는 그대로 두고 실패하는 테스트에만 skip을 달았습니다.
+- `JsonWithArrayEmbeddableTest`, `CompositeElementTest`, `FormulaFromHbmTests`: main은 클래스 전체를 건너뛰지만,
+  6.6.12에서는 통과하는 메서드가 있어서 실패하는 메서드에만 달았습니다.
+- `LockTest`의 두 테스트: main은 모든 버전에서 건너뛰지만, Nightly(11.5)에서는 통과하므로 11.5 전에만 건너뜁니다.
+- 10.2에서만 건너뛰는 두 테스트: main은 `VersionMatchMode`로 버전 범위를 정하지만 6.6.12에는 없어서, 주 버전만
+  보는 `majorVersion = 10`으로 가립니다.
+
 ## CI
 
 CUBRID/hibernate-orm 저장소의 GitHub Actions에서 돌며, 워크플로는 이 브랜치의
@@ -170,8 +244,9 @@ main 자신의 CUBRID CI도 같은 시각에 돌기 때문에, 둘은 보통 같
 - 실행마다 Summary 탭에 Report Summary가 나옵니다. 버전별 표(테스트, 건너뜀, 실패, 새 실패, 고쳐짐),
   What changed(직전 매일 실행과 달라진 엔진 빌드, 드라이버, 커밋), New failures, Fixed, Coverage(건너뛴
   테스트와 테스트 수의 변화), Still failing(계속 실패하는 테스트와 실패가 시작된 날) 순서입니다.
-- 실패 0이 목표가 아닙니다. CUBRID가 지원하지 않는 기능을 쓰는 테스트, Hibernate 6.6 본체의 결함으로
-  실패하는 테스트가 원래 있습니다. 볼 것은 직전 매일 실행과 달라진 부분입니다.
+- 실패 0이 목표가 아닙니다. CUBRID가 지원하지 않는 기능을 쓰는 테스트는 건너뛰지만("테스트에서 바꾼 것"),
+  JDBC 드라이버의 결함과 Hibernate 6.6 본체의 결함으로 실패하는 테스트는 고칠 곳이 따로 있어서 실패로 남겨
+  둡니다. 볼 것은 직전 매일 실행과 달라진 부분입니다.
 - 매일 실행만 다음 비교의 기준이 됩니다. push나 수동 실행은 매일 비교에 끼어들지 않습니다.
 - Artifacts: `test-results-<버전>`(JUnit XML), `cubrid-results-<버전>`(버전별 요약, 30일 보관), 매일
   실행의 `cubrid-report-state`(다음 비교의 기준, 90일), 그 밖의 실행의 `cubrid-report`(90일).
@@ -196,6 +271,8 @@ gh workflow run cubrid-ci.yml -R CUBRID/hibernate-orm --ref 6.6.12-cubrid \
 - 배포판 드라이버 버전: 루트 `settings.gradle`의 `version "cubrid", ...`와 두 샘플 pom의
   `cubrid-jdbc.version`을 함께 바꿉니다.
 - 매일 실행의 시각과 대상 브랜치: main의 `.github/workflows/cubrid-ci-6.6.yml`(cron과 `BRANCH`)입니다.
+- 테스트를 더 건너뛰거나 되살릴 때: 그 테스트가 낸 실패 메시지로 이유를 확인하고, main이 같은 테스트를 어떻게
+  처리했는지 본 뒤 "테스트에서 바꾼 것"의 표를 함께 고칩니다. 드라이버나 Hibernate 본체의 결함은 건너뛰지 않습니다.
 - Hibernate 기준 버전을 바꿀 때(예: eGovFrame 5.1 정식이 6.6.58로 나올 때): 새 태그에서 브랜치를 만들어 이
   브랜치의 커밋을 옮기고, main의 `BRANCH`를 바꿉니다. 위 표의 첫 세 줄(미러, 빌드 캐시 서버, 컨테이너 도구)은
   6.6.12에 없어서 뒤 버전에서 가져온 것이므로, 새 태그에 이미 들어 있는 것은 옮기지 않습니다.
