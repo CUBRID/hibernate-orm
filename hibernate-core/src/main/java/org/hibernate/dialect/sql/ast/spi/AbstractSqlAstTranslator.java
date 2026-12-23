@@ -20,11 +20,15 @@ import org.hibernate.sql.ast.internal.TransformedColumnsQuery;
 import org.hibernate.sql.ast.spi.model.ColumnValueParameter;
 import org.hibernate.sql.ast.spi.query.SqlAstTreeHelper;
 import org.hibernate.sql.spi.StringBuilderDialectSqlAppender;
+import org.hibernate.sql.spi.mutation.jdbc.JdbcInsertMutation;
 import org.hibernate.temporal.TemporalTableStrategy;
 import org.hibernate.dialect.Dialect;
 import org.hibernate.dialect.array.spi.ArraySupport;
+import org.hibernate.dialect.jdbc.spi.InsertSelectExecution;
+import org.hibernate.dialect.lock.spi.LockingClauseRequest;
 import org.hibernate.dialect.lock.spi.LockingClauseStrategy;
 import org.hibernate.dialect.lock.spi.OuterJoinLockingType;
+import org.hibernate.dialect.lock.spi.PessimisticLockKind;
 import org.hibernate.dialect.function.array.DdlTypeHelper;
 import org.hibernate.dialect.function.spi.ExpressionCoercionSupport;
 import org.hibernate.dialect.function.spi.WindowFunctionSupport;
@@ -135,6 +139,7 @@ import org.hibernate.sql.ast.spi.query.expression.Summarization;
 import org.hibernate.sql.ast.spi.query.expression.TrimSpecification;
 import org.hibernate.sql.ast.spi.query.expression.UnaryOperation;
 import org.hibernate.sql.ast.spi.query.expression.UnparsedNumericLiteral;
+import org.hibernate.sql.ast.spi.query.from.ChangeTableReference;
 import org.hibernate.sql.ast.spi.query.from.DerivedTableReference;
 import org.hibernate.sql.ast.spi.query.from.FromClause;
 import org.hibernate.sql.ast.spi.query.from.FunctionTableReference;
@@ -247,6 +252,7 @@ import java.util.function.Function;
 import static java.util.Collections.emptyList;
 import static org.hibernate.internal.util.StringHelper.isNotEmpty;
 import static org.hibernate.persister.entity.DiscriminatorHelper.jdbcLiteral;
+import static org.hibernate.persister.filter.internal.FilterHelper.indexOfFilterParameter;
 import static org.hibernate.query.common.TemporalUnit.DAY;
 import static org.hibernate.query.common.TemporalUnit.MONTH;
 import static org.hibernate.query.common.TemporalUnit.NANOSECOND;
@@ -382,6 +388,8 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 
 	// In-flight state
 	private final StringBuilder sqlBuffer = new StringBuilder();
+	// Offset of the repeatable source of an INSERT SELECT which JDBC cannot batch.
+	private int insertSelectSourceStart;
 
 	private final List<JdbcParameterBinder> parameterBinders = new ArrayList<>();
 	private final List<JdbcParameterBinder> parameterBindersView = Collections.unmodifiableList( parameterBinders );
@@ -1032,9 +1040,10 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 	@Nonnull
 	private JdbcOperationQueryMutation translateInsert(InsertSelectStatement sqlAst) {
 		final var conflictPlan = determineInsertConflictPlan( sqlAst );
+		renderMutationLockingHint( sqlAst.getSourceSelectStatement() );
 		visitInsertStatement( sqlAst, conflictPlan );
 
-		final var builder = queryMutationBuilder();
+		final var builder = queryMutationBuilder().rowCountParameter( usesInsertRowCountParameter( sqlAst ) );
 		if ( conflictPlan instanceof InsertConflictRenderingPlan.ConstraintViolation ) {
 			builder.uniqueConstraintNameThatMayFail( determineUniqueConstraintNameThatMayFail( sqlAst ) );
 		}
@@ -1075,6 +1084,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 		if ( hasLimit() && !( paginationPlan instanceof PaginationRenderingPlan.None ) ) {
 			prepareLimitOffsetParameters();
 		}
+		renderMutationLockingHint( selectStatement.getQueryPart() );
 		visitSelectStatement( selectStatement );
 
 		final int rowsToSkip;
@@ -1981,8 +1991,61 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 		}
 
 		renderInsertTarget( statement );
+		renderInsertOutput( statement );
 		renderInsertSource( statement, conflictPlan );
 		renderConflictClause( statement, conflictPlan );
+	}
+
+	/// Whether this insert is rendered as a call returning its row count.
+	@SPI(IMPLEMENT)
+	protected boolean usesInsertRowCountParameter(InsertSelectStatement statement) {
+		return false;
+	}
+
+	/// Render the query of a cursor with generated column names c0, c1, and so on.
+	@SPI(USE)
+	protected final void renderCursorQuery(QuerySpec query) {
+		final int firstBinder = parameterBinders.size();
+		final boolean previous = needsSelectAliases;
+		try {
+			needsSelectAliases = true;
+			query.accept( this );
+			for ( int i = firstBinder; i < parameterBinders.size(); i++ ) {
+				parameterBinders.set( i, parameterBinders.get( i ).withParameterContext( ParameterContext.CURSOR_QUERY ) );
+			}
+		}
+		finally {
+			needsSelectAliases = previous;
+		}
+	}
+
+	/// Stage a row from a cursor rendered using [#renderCursorQuery].
+	/// Apply the same target column transformations as an ordinary INSERT SELECT.
+	@SPI(USE)
+	protected final void renderCursorInsert(InsertSelectStatement statement, String rowVariable) {
+		renderInsertTarget( statement );
+		appendSql( "values (" );
+		renderInsertProjection( statement.getTargetColumns(), rowVariable );
+		appendSql( ')' );
+	}
+
+	private void renderInsertProjection(List<ColumnReference> columns, String qualifier) {
+		for ( int i = 0; i < columns.size(); i++ ) {
+			if ( i > 0 ) {
+				appendSql( ',' );
+			}
+			final var column = columns.get( i );
+			final var value = new ColumnReference( qualifier, "c" + i, false, null, column.getJdbcMapping() );
+			transformWrite( column, value ).accept( this );
+		}
+	}
+
+	/// Render the optional OUTPUT INTO clause between the target and source.
+	@SPI(IMPLEMENT)
+	protected void renderInsertOutput(InsertSelectStatement statement) {
+		if ( statement.getOutput() != null ) {
+			throw new UnsupportedOperationException( "INSERT with OUTPUT INTO is not supported" );
+		}
 	}
 
 	/// Renders the insert command, target and target columns inside INSERT,
@@ -1994,10 +2057,16 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 	protected final void renderInsertTarget(InsertSelectStatement statement) {
 		withClause( Clause.INSERT, () -> {
 			renderInsertCommand();
-			renderDmlTargetTableExpression( statement.getTargetTable() );
-			renderInsertTargetColumnList( statement.getTargetColumns() );
-			appendSql( WHITESPACE );
+			renderInsertDestination( statement );
 		} );
+	}
+
+	/// The target table and column list shared by INSERT and OUTPUT INTO.
+	@SPI(USE)
+	protected final void renderInsertDestination(InsertSelectStatement statement) {
+		renderDmlTargetTableExpression( statement.getTargetTable() );
+		renderInsertTargetColumnList( statement.getTargetColumns() );
+		appendSql( WHITESPACE );
 	}
 
 	private void renderInsertCommand() {
@@ -2071,17 +2140,11 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 		else {
 			// Apply the write transformation after DISTINCT, grouping, and set operations.
 			final var aliases = new ArrayList<String>( columns.size() );
-			appendSql( "select " );
 			for ( int i = 0; i < columns.size(); i++ ) {
-				if ( i > 0 ) {
-					appendSql( ',' );
-				}
-				final String alias = "c" + i;
-				aliases.add( alias );
-				final var column = columns.get( i );
-				final var value = new ColumnReference( "src_", alias, false, null, column.getJdbcMapping() );
-				transformWrite( column, value ).accept( this );
+				aliases.add( "c" + i );
 			}
+			appendSql( "select " );
+			renderInsertProjection( columns, "src_" );
 			appendSql( " from " );
 			renderQueryPartTableReferenceWithSelectListAliases(
 					new QueryPartTableReference(
@@ -2481,7 +2544,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 	}
 
 	protected final void visitValuesList(List<Values> valuesList) {
-		if ( dialect.getValuesListSupport().supports( ValuesListSupport.Context.INSERT ) ) {
+		if ( dialect.getValuesListSupport().supportsInsert( valuesList.size() ) ) {
 			// The elements of the values clause of an insert statement are direct column values
 			renderValuesListStandard( valuesList, true );
 		}
@@ -2618,7 +2681,40 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 		return true;
 	}
 
+	private void renderMutationLockingHint(@Nullable QueryPart source) {
+		if ( source instanceof QuerySpec query && query.getMutationLock() != null ) {
+			appendSql( dialect.getLockingSupport().getMutationLockingHint( query.getMutationLock().kind() ) );
+		}
+	}
+
+	private void renderMutationLock(QuerySpec.MutationLock lock) {
+		final var target = lock.target();
+		final List<LockingClauseRequest.Target> targets = new ArrayList<>();
+		if ( !lock.columns().isEmpty() ) {
+			for ( var column : lock.columns() ) {
+				targets.add( new LockingClauseRequest.ColumnTarget( column.getQualifier(), column.getColumnExpression() ) );
+			}
+		}
+		else {
+			final var primary = target.getPrimaryTableReference();
+			targets.add( new LockingClauseRequest.TableTarget( primary.getIdentificationVariable() ) );
+			for ( var join : target.getTableReferenceJoins() ) {
+				if ( join.getJoinType() == SqlAstJoinType.INNER ) {
+					final var table = join.getJoinedTableReference();
+					targets.add( new LockingClauseRequest.TableTarget( table.getIdentificationVariable() ) );
+				}
+			}
+		}
+		final var renderer = dialect.getLockingSupport().getMutationLockingClauseRenderer( lock.kind() );
+		appendSql( renderer.render( new LockingClauseRequest( PessimisticLockKind.UPDATE, Timeouts.WAIT_FOREVER, targets ) ) );
+	}
+
 	protected final void renderForUpdateClause(QuerySpec querySpec) {
+		final var mutationLock = querySpec.getMutationLock();
+		if ( mutationLock != null ) {
+			renderMutationLock( mutationLock );
+			return;
+		}
 		if ( querySpec != lockingTarget ) {
 			// this check is intended to help with Oracle, though
 			// really any dialect translator could leverage this
@@ -3271,7 +3367,8 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 
 	private void visitCteStatement(CteStatement cte) {
 		appendSql( cte.getCteTable().getTableExpression() );
-		if ( getCteSupport().supportsCteHeaderColumnList() ) {
+		// A data-modifying CTE without RETURNING has no column list.
+		if ( getCteSupport().supportsCteHeaderColumnList() && !cte.getCteTable().getCteColumns().isEmpty() ) {
 			appendSql( " (" );
 			renderCteColumns( cte );
 			appendSql( ")" );
@@ -7457,7 +7554,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 		if ( literalFormatter == null ) {
 			final int parameterPosition = addParameterBinderOnly( literal );
 			final var jdbcType = literal.getJdbcMapping().getJdbcType();
-			final String marker = parameterMarkerStrategy.createMarker( parameterPosition, jdbcType );
+			final String marker = createParameterMarker( parameterPosition, jdbcType, literal );
 
 			if ( castParameter ) {
 				renderCasted( new LiteralAsParameter<>( literal, marker ) );
@@ -7554,9 +7651,26 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 		}
 	}
 
+	/// A separate source table can be named directly in FROM. Rejoining the
+	/// target by entity id would also match other revisions of the same entity.
+	protected static boolean hasIndependentFromClause(UpdateStatement statement) {
+		final var roots = statement.getFromClause().getRoots();
+		return roots.size() == 2
+				&& roots.get( 0 ).getPrimaryTableReference() == statement.getTargetTable()
+				&& roots.get( 0 ).getTableReferenceJoins().isEmpty()
+				&& !roots.get( 0 ).hasRealJoins()
+				&& roots.get( 1 ).getPrimaryTableReference() instanceof NamedTableReference
+				&& roots.get( 1 ).getTableReferenceJoins().isEmpty()
+				&& !roots.get( 1 ).hasRealJoins();
+	}
+
 	protected void renderFromClauseJoiningDmlTargetReference(UpdateStatement statement) {
 		final var fromClause = statement.getFromClause();
-		if ( hasNonTrivialFromClause( fromClause ) ) {
+		if ( hasIndependentFromClause( statement ) ) {
+			appendSql( " from " );
+			withClause( Clause.FROM, () -> renderFromClauseRoot( fromClause.getRoots().get( 1 ), NO_SEPARATOR ) );
+		}
+		else if ( hasNonTrivialFromClause( fromClause ) ) {
 			visitFromClause( fromClause );
 			final var dmlTargetTableGroup = statement.getFromClause().getRoots().get( 0 );
 			assert dmlTargetTableGroup.getPrimaryTableReference() == statement.getTargetTable();
@@ -8059,10 +8173,21 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 
 	private void renderNamedTableReference(
 			NamedTableReference tableReference, LockMode lockMode) {
+		if ( tableReference instanceof ChangeTableReference changeTable ) {
+			appendSql( changeTable.getKind().name().toLowerCase( Locale.ROOT ) );
+			appendSql( " table (" );
+			changeTable.getMutation().accept( this );
+			appendSql( CLOSE_PARENTHESIS );
+			renderTableReferenceIdentificationVariable( changeTable );
+			return;
+		}
+		if ( getCurrentQueryPart() instanceof QuerySpec query
+				&& query.getMutationLock() != null && query.getMutationLock().includes( tableReference ) ) {
+			lockMode = LockMode.PESSIMISTIC_WRITE;
+		}
 		final String tableExpression = tableReference.getTableExpression();
-		final boolean unionTableReference = tableReference instanceof UnionTableReference
-				&& tableExpression.startsWith( "(" )
-				&& tableExpression.endsWith( ")" );
+		final boolean unionTableReference = tableReference instanceof UnionTableReference union
+				&& union.isDerivedTable();
 		final var pruningPredicate = nonemptyPredicate( tableReference.getPruningPredicate() );
 		if ( unionTableReference ) {
 			renderUnionTableExpression( tableExpression, lockMode );
@@ -9686,13 +9811,21 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 		} );
 	}
 
+	/// The SQL expression for a bound parameter, before any JDBC write
+	/// transformation. A procedural block may reference a named input here
+	/// and declare its JDBC marker in the statement prefix.
+	@SPI(IMPLEMENT)
+	protected String createParameterMarker(int position, JdbcType jdbcType, Expression parameter) {
+		return parameterMarkerStrategy.createMarker( position, jdbcType );
+	}
+
 	/**
 	 * Renders a parameter marker for the given position
 	 */
 	protected void renderParameterAsParameter(int position, JdbcParameter jdbcParameter) {
 		final var jdbcType = jdbcParameter.getExpressionType().getJdbcMapping( 0 ).getJdbcType();
 		assert jdbcType != null;
-		final String parameterMarker = parameterMarkerStrategy.createMarker( position, jdbcType );
+		final String parameterMarker = createParameterMarker( position, jdbcType, jdbcParameter );
 		final var size =
 				jdbcParameter.getExpressionType() instanceof SqlTypedMapping sqlTypedMapping
 						? sqlTypedMapping.toSize()
@@ -10571,7 +10704,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 
 	private int processFilterParameter(FilterFragmentParameter parameter, String sqlFragment, int startPosition) {
 		final String marker = ":" + parameter.getFilterName() + "." + parameter.getParameterName();
-		final int markerStart = sqlFragment.indexOf( marker, startPosition );
+		final int markerStart = indexOfFilterParameter( sqlFragment, marker, startPosition );
 
 		appendSql( sqlFragment.substring( startPosition, markerStart ) );
 
@@ -11682,8 +11815,18 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 
 	private T translateTableMutation(TableMutation<?> mutation) {
 		mutation.accept( this );
+		final var sql = getSql();
+		final var operation = mutation.createMutationOperation( sql, parameterBinders );
+		if ( insertSelectSourceStart != 0 && operation instanceof JdbcInsertMutation insert ) {
+			// TableInsertSelect copies may affect zero or many rows per key. They
+			// need no individual row counts. Each arm restricts a source key by
+			// equality, so binding a null key for an unused arm selects no rows.
+			final var additionalSource = " union all " + sql.substring( insertSelectSourceStart );
+			//noinspection unchecked
+			return (T) new JdbcInsertMutation( insert, size -> sql + additionalSource.repeat( size - 1 ) );
+		}
 		//noinspection unchecked
-		return (T) mutation.createMutationOperation( getSql(), parameterBinders );
+		return (T) operation;
 	}
 
 	@Override
@@ -11870,7 +12013,11 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 			separator = ',';
 		}
 
-		appendSql( ") select " );
+		appendSql( ") " );
+		if ( !dialect.supports( InsertSelectExecution.BATCH ) ) {
+			insertSelectSourceStart = sqlBuffer.length();
+		}
+		appendSql( "select " );
 		clauseStack.push( Clause.SELECT );
 		try {
 			String selectSeparator = "";
@@ -11909,9 +12056,7 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 			String restrictionSeparator = " where ";
 			for ( int i = 0; i < keyRestrictions.size(); i++ ) {
 				appendSql( restrictionSeparator );
-				appendSql( keyColumn( tableInsert, i ) );
-				appendSql( '=' );
-				keyRestrictions.get( i ).getValueExpression().accept( this );
+				renderCopiedKeyRestriction( tableInsert, i );
 				restrictionSeparator = " and ";
 			}
 			if ( rowOrderColumn != null ) {
@@ -12004,6 +12149,27 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 		}
 		else {
 			appendSql( sourceTableName );
+		}
+	}
+
+	/// The copy preserves stored keys, but the parameter is a domain identifier.
+	private void renderCopiedKeyRestriction(TableInsertSelect tableInsert, int position) {
+		final var binding = tableInsert.getKeyRestrictions().get( position );
+		if ( tableInsert.getAnchorTableName() == null ) {
+			final boolean qualified = tableInsert.getRowOrderColumn() != null || tableInsert.getOpenRowColumn() != null;
+			renderKeyRestriction( binding, qualified ? "s" : null );
+		}
+		else {
+			// A secondary table may use a different name for the key column.
+			final var key = binding.getColumnReference();
+			final var anchor = new ColumnReference(
+					"a",
+					tableInsert.getAnchorKeyColumns().get( position ),
+					false,
+					key.getValueTransformer(),
+					key.getJdbcMapping()
+			);
+			renderKeyRestriction( anchor, "a", binding.getValueExpression() );
 		}
 	}
 
@@ -12157,7 +12323,10 @@ public abstract class AbstractSqlAstTranslator<T extends JdbcOperation> implemen
 		final var column = alias == null
 				? binding.getColumnReference()
 				: new ColumnReference( alias, binding.getSelectableMapping() );
-		final var value = binding.getValueExpression();
+		renderKeyRestriction( column, alias, binding.getValueExpression() );
+	}
+
+	private void renderKeyRestriction(ColumnReference column, @Nullable String alias, Expression value) {
 		if ( !renderEqualityComparison( column, ComparisonOperator.EQUAL, value ) ) {
 			renderColumnRead( column, alias );
 			appendSql( '=' );

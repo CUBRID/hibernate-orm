@@ -118,6 +118,8 @@ import org.hibernate.query.sqm.function.SelfRenderingSqmFunction;
 import org.hibernate.query.sqm.function.SqmFunctionRegistry;
 import org.hibernate.query.sqm.internal.CollectionFetchPaginationHelper;
 import org.hibernate.query.sqm.internal.SqmCollectionFetchValidator;
+import org.hibernate.query.sqm.mutation.internal.PooledSequenceInsert;
+import org.hibernate.query.sqm.mutation.internal.SqmMutationStrategyHelper;
 import org.hibernate.query.sqm.produce.function.internal.PatternRenderer;
 import org.hibernate.query.sqm.spi.BaseSemanticQueryWalker;
 import org.hibernate.query.sqm.spi.SqmCreationHelper;
@@ -1168,7 +1170,14 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 			final var rootTableGroup = getFromClauseAccess().getTableGroup( sqmTarget.getNavigablePath() );
 
 			final var assignments = visitSetClause( sqmStatement.getSetClause() );
-			addVersionedAssignment( assignments::add, sqmStatement );
+			final boolean increment = entityDescriptor.isVersioned()
+					&& entityDescriptor.getMutationQuerySupport() != null
+					&& SqmMutationStrategyHelper.requiresVersionIncrement(
+							sqmStatement,
+							entityDescriptor,
+							SqmMutationStrategyHelper.assignedAttributes( sqmStatement, entityDescriptor )
+					);
+			addVersionedAssignment( assignments::add, sqmStatement, increment );
 
 			Predicate suppliedPredicate = null;
 			final var whereClause = sqmStatement.getWhereClause();
@@ -1196,7 +1205,14 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 	}
 
 	public void addVersionedAssignment(Consumer<Assignment> assignmentConsumer, SqmUpdateStatement<?> sqmStatement) {
-		if ( sqmStatement.isVersioned() ) {
+		addVersionedAssignment( assignmentConsumer, sqmStatement, false );
+	}
+
+	public void addVersionedAssignment(
+			Consumer<Assignment> assignmentConsumer,
+			SqmUpdateStatement<?> sqmStatement,
+			boolean requireVersionIncrement) {
+		if ( sqmStatement.isVersioned() || requireVersionIncrement ) {
 			final var persister =
 					getMappingMetamodel()
 							.findEntityDescriptor( sqmStatement.getTarget().getEntityName() );
@@ -1209,19 +1225,19 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 				throw new SemanticException( "User-defined version types not supported for increment option", (String) null );
 			}
 
-			currentClauseStack.push( Clause.SET );
 			final var versionMapping = persister.getVersionMapping();
-			final var targetColumnReferences = BasicValuedPathInterpretation.from(
-					(SqmBasicValuedSimplePath<?>)
-							SqmExpressionHelper.get( sqmStatement.getRoot(),
-									versionMapping.getPartName() ),
-					this,
-					jpaQueryComplianceEnabled
-			).getColumnReferences();
-			currentClauseStack.pop();
-			assert targetColumnReferences.size() == 1;
-
-			final var versionColumn = targetColumnReferences.get( 0 );
+			final var versionPath = (SqmBasicValuedSimplePath<?>)
+					SqmExpressionHelper.get( sqmStatement.getRoot(), versionMapping.getPartName() );
+			final ColumnReference versionColumn;
+			currentClauseStack.push( Clause.SET );
+			try {
+				// Visit the path like an explicit assignment so we retain the join to the table declaring the version.
+				versionColumn = visitBasicValuedPath( versionPath ).getColumnReference();
+			}
+			finally {
+				currentClauseStack.pop();
+			}
+			assert versionColumn != null;
 			final var value =
 					versionMapping.getJdbcMapping().getJdbcType().isTemporal()
 							? new VersionTypeSeedParameterSpecification( versionMapping )
@@ -1538,14 +1554,16 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		);
 
 		insertStatement.getSourceSelectStatement().visitQuerySpecs(
-				querySpec -> {
-					final boolean appliedRowNumber =
-							additionalInsertValues.applySelections( querySpec, getSessionFactory() );
-					// Just make sure that if we get here, a row number will never be applied
-					// If this requires the special row number handling, it should use the mutation strategy
-					assert !appliedRowNumber;
-				}
+				querySpec -> additionalInsertValues.applySelections( querySpec, getSessionFactory() )
 		);
+		if ( additionalInsertValues.requiresRowNumberIntermediate() ) {
+			assert PooledSequenceInsert.canUseWindow( entityDescriptor, sqmStatement );
+			PooledSequenceInsert.applyWindow(
+					insertStatement,
+					entityDescriptor,
+					sqmStatement.getTarget().getNavigablePath()
+			);
+		}
 
 		insertStatement.setConflictClause( visitConflictClause( sqmStatement.getConflictClause() ) );
 
@@ -3956,7 +3974,14 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		}
 		final var sqmTreats = sqmFrom.getSqmTreats();
 		if ( !sqmTreats.isEmpty() ) {
-			final var queryPartProcessingState = getSqlAstQueryPartProcessingState();
+			if ( !( getCurrentProcessingState() instanceof SqlAstQueryPartProcessingState queryPartProcessingState ) ) {
+				// In a mutation, a treat in the restriction applies only where it occurs.
+				// Still consume any explicit joins declared on the treated path.
+				for ( var sqmTreat : sqmTreats ) {
+					consumeExplicitJoins( sqmTreat, getActualTableGroup( lhsTableGroup, sqmTreat ) );
+				}
+				return;
+			}
 			queryPartProcessingState.registerTreatedFrom( sqmFrom );
 			// If a SqmFrom is used anywhere even though treats exists,
 			// the treats are context dependent and hence we need to downgrade TREAT entity uses to EXPRESSION.
@@ -5799,7 +5824,8 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 	private void registerProjectionUsageFromDescriptor(TableGroup tableGroup, CollectionPart descriptor) {
 		if ( descriptor instanceof EntityCollectionPart entityCollectionPart ) {
 			final var entityMappingType = entityCollectionPart.getEntityMappingType();
-			registerEntityNameUsage( tableGroup, EntityNameUse.PROJECTION, entityMappingType.getEntityName(), true );
+			final var partTableGroup = ( (PluralTableGroup) tableGroup ).getTableGroup( descriptor.getNature() );
+			registerEntityNameUsage( partTableGroup, EntityNameUse.PROJECTION, entityMappingType.getEntityName(), true );
 		}
 	}
 
@@ -10448,8 +10474,11 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 
 			if ( fetch != null && fetch.getTiming() == FetchTiming.IMMEDIATE ) {
 				if ( fetchable instanceof TableGroupJoinProducer ) {
-					if ( joined && fetchable instanceof PluralAttributeMapping ) {
+					if ( joined && fetchable instanceof PluralAttributeMapping collection ) {
 						containsCollectionFetches = true;
+						if ( collection.getIndexDescriptor() instanceof EntityCollectionPart key ) {
+							registerProjectionUsageFromDescriptor( fromClauseIndex.getTableGroup( fetchablePath ), key );
+						}
 					}
 					if ( joinedTableGroup != null ) {
 						final var actualTableGroup =

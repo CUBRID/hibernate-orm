@@ -2,9 +2,11 @@ package org.hibernate.temporal.spi;
 
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
@@ -17,8 +19,11 @@ import org.hibernate.engine.spi.EntityKey;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 import org.hibernate.metamodel.mapping.SelectableMapping;
 import org.hibernate.persister.collection.mutation.CollectionHistoryWriter;
+import org.hibernate.persister.entity.mutation.EntityBulkChangeSupport;
+import org.hibernate.persister.entity.mutation.EntityBulkHistorySupport;
 import org.hibernate.persister.entity.mutation.HistoryRevisionWriter;
 import org.hibernate.persister.entity.mutation.RowLocation;
+import org.hibernate.persister.state.spi.MutationLog;
 
 /// Transaction-scoped queue of the entities and collections whose revisions
 /// must be written to a [history table][org.hibernate.temporal.TemporalTableStrategy#HISTORY_TABLE].
@@ -47,12 +52,68 @@ import org.hibernate.persister.entity.mutation.RowLocation;
 /// Outside of a transaction there is no changeset to wait for, and an entity
 /// or collection is reconciled as soon as its current rows have been written.
 ///
+/// Once a mutation query modifies entities of a hierarchy, the changes to its
+/// entities are added to the [change log][EntityBulkHistorySupport] of the
+/// hierarchy instead, and their revisions are written from there.
+///
 /// @author Gavin King
 /// @since 8.0
 @Incubating(since = "8.0")
 public class HistoryWorkQueue {
 	private final Map<EntityKey, Change> changes = new LinkedHashMap<>();
 	private final Map<CollectionKey, CollectionChange> collectionChanges = new LinkedHashMap<>();
+	/// The entities of each hierarchy which mutation queries modified
+	private final Map<EntityBulkHistorySupport, EntityBulkChangeSupport.Changes> bulkChanges = new LinkedHashMap<>();
+
+	/// The hierarchies in the single table strategy of whose entities mutation
+	/// queries created revisions
+	private final Set<String> revisionsCreatedByQuery = new HashSet<>();
+	private int revisionQueryCount;
+
+	/// Remember that a mutation query created revisions of entities of the
+	/// hierarchy with the given root entity, which keeps its revisions in the
+	/// [single table strategy][org.hibernate.temporal.TemporalTableStrategy#SINGLE_TABLE].
+	@Internal
+	public void revisionsCreatedByQuery(String rootEntityName) {
+		revisionsCreatedByQuery.add( rootEntityName );
+		revisionQueryCount++;
+	}
+
+	/// The number of mutation queries which created revisions in this transaction,
+	/// or zero if none affected the given hierarchy. A new query invalidates
+	/// negative results of revision checks, even across sessions sharing the transaction.
+	@Internal
+	public int revisionQueryCount(String rootEntityName) {
+		return revisionsCreatedByQuery.contains( rootEntityName ) ? revisionQueryCount : 0;
+	}
+
+	/// The entities of the given hierarchy which mutation queries modified.
+	@Internal
+	public EntityBulkChangeSupport.Changes bulkChanges(EntityBulkHistorySupport support) {
+		return bulkChanges.computeIfAbsent( support, s -> new EntityBulkChangeSupport.Changes() );
+	}
+
+	/// Log the changes to entities of the given hierarchy in its change log.
+	private void logEntityChanges(
+			EntityBulkHistorySupport support,
+			EntityBulkChangeSupport.Changes bulkChanges,
+			SharedSessionContractImplementor session) {
+		final String rootEntityName = support.getRootPersister().getEntityName();
+		final List<Object> ids = new ArrayList<>();
+		final List<MutationLog.Change> kinds = new ArrayList<>();
+		for ( var iterator = changes.entrySet().iterator(); iterator.hasNext(); ) {
+			final var entry = iterator.next();
+			if ( entry.getKey().getPersister().getRootEntityName().equals( rootEntityName ) ) {
+				final var change = entry.getValue().bulkChange();
+				if ( change != MutationLog.Change.NONE ) {
+					ids.add( entry.getKey().getIdentifier() );
+					kinds.add( change );
+				}
+				iterator.remove();
+			}
+		}
+		support.logEntityChanges( bulkChanges, ids, kinds, session );
+	}
 
 	/// Record the insertion of the current row of an entity.
 	public void entityInserted(Object id, HistoryRevisionWriter writer, SharedSessionContractImplementor session) {
@@ -150,6 +211,14 @@ public class HistoryWorkQueue {
 	/// Write the final revisions after all participating sessions have flushed.
 	public void writeRevisions(SharedSessionContractImplementor session) {
 		try {
+			if ( !bulkChanges.isEmpty() ) {
+				bulkChanges.entrySet().removeIf( entry -> entry.getKey().discardIfEmpty( entry.getValue(), session ) );
+			}
+			// The changes to entities of hierarchies which mutation queries modified
+			// are written with the entities in their change logs.
+			for ( var entry : bulkChanges.entrySet() ) {
+				logEntityChanges( entry.getKey(), entry.getValue(), session );
+			}
 			// End every superseded revision before opening any new one,
 			// since a new revision is itself an open revision of its entity.
 			for ( var entry : changes.entrySet() ) {
@@ -176,6 +245,16 @@ public class HistoryWorkQueue {
 				change.openRows( session );
 			}
 			session.getJdbcCoordinator().executeBatch();
+			for ( var entry : bulkChanges.entrySet() ) {
+				entry.getKey().writeRevisions( entry.getValue(), session );
+			}
+			for ( var entry : bulkChanges.entrySet() ) {
+				entry.getKey().clear( entry.getValue(), session );
+			}
+		}
+		catch (RuntimeException | Error failure) {
+			EntityBulkChangeSupport.dropLocalLogsAfterFailure( bulkChanges, session, failure );
+			throw failure;
 		}
 		finally {
 			clear();
@@ -187,6 +266,9 @@ public class HistoryWorkQueue {
 	public void clear() {
 		changes.clear();
 		collectionChanges.clear();
+		bulkChanges.clear();
+		revisionsCreatedByQuery.clear();
+		revisionQueryCount = 0;
 	}
 
 	/// The rows of one collection which were written during the changeset.
@@ -365,6 +447,22 @@ public class HistoryWorkQueue {
 					columns,
 					rowLocation
 			);
+		}
+
+		/// The change to the entity as recorded in the change log.
+		MutationLog.Change bulkChange() {
+			if ( !exists ) {
+				return hadRevision ? MutationLog.Change.DELETE : MutationLog.Change.NONE;
+			}
+			else if ( !hadRevision ) {
+				return MutationLog.Change.CREATE;
+			}
+			else if ( newRevision ) {
+				return MutationLog.Change.UPDATE;
+			}
+			else {
+				return refreshesRevision() ? MutationLog.Change.REFRESH : MutationLog.Change.NONE;
+			}
 		}
 
 		boolean endsRevision() {

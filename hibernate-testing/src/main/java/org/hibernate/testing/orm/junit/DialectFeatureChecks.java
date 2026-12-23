@@ -60,9 +60,12 @@ import org.hibernate.dialect.CockroachDialect;
 import org.hibernate.dialect.generated.spi.GeneratedValuesSupport;
 import org.hibernate.dialect.identifier.spi.IdentifierHelperBuildRequest;
 import org.hibernate.dialect.sql.ast.spi.CteSupport;
+import org.hibernate.dialect.sql.ast.spi.MutationKind;
+import org.hibernate.dialect.sql.ast.spi.MutationSyntaxCapability;
 import org.hibernate.dialect.sql.ast.spi.ValuesListSupport;
 import org.hibernate.dialect.DB2Dialect;
 import org.hibernate.dialect.Dialect;
+import org.hibernate.dialect.lock.spi.LockingSupport.MutationLocking;
 import org.hibernate.engine.jdbc.Size;
 import org.hibernate.engine.jdbc.env.spi.IdentifierHelperBuilder;
 import org.hibernate.engine.jdbc.env.spi.IdentifierCaseStrategy;
@@ -1039,6 +1042,72 @@ abstract public class DialectFeatureChecks {
 	public static class SupportsExtractDayOfWeekYearMonth implements DialectFeatureCheck {
 		public boolean apply(Dialect dialect) {
 			return !( dialect instanceof InformixDialect );
+		}
+	}
+
+	public static class SupportsReturningIntoInsert implements DialectFeatureCheck {
+		@Override
+		public boolean apply(Dialect dialect) {
+			return dialect.getCteSupport().supports( CteSupport.MutationFeature.RETURNING_INTO_INSERT );
+		}
+	}
+
+	public static class SupportsMutationLocking implements DialectFeatureCheck {
+		@Override
+		public boolean apply(Dialect dialect) {
+			// These tests require a blocking lock. A range hint can instead
+			// validate the read at commit and abort the transaction on conflict.
+			final var strategy = dialect.getLockingSupport().getMutationLocking( MutationKind.UPDATE );
+			return strategy != MutationLocking.NONE && strategy != MutationLocking.STATEMENT_HINT;
+		}
+	}
+
+	public static class SupportsReturningIntoCte implements DialectFeatureCheck {
+		@Override
+		public boolean apply(Dialect dialect) {
+			return dialect.getCteSupport().supports( CteSupport.MutationFeature.RETURNING_INTO_CTE );
+		}
+	}
+
+	public static class SupportsCombinedMutations implements DialectFeatureCheck {
+		@Override
+		public boolean apply(Dialect dialect) {
+			final var support = dialect.getCteSupport();
+			return support.supports( CteSupport.MutationFeature.RETURNING_INTO_INSERT )
+					&& support.supports( CteSupport.MutationFeature.RETURNING_INTO_CTE )
+					&& !support.supports( CteSupport.MutationFeature.SINGLE_MUTATION_PER_TABLE );
+		}
+	}
+
+	public static class SupportsAtomicInsertLogging implements DialectFeatureCheck {
+		@Override
+		public boolean apply(Dialect dialect) {
+			final var syntax = dialect.getMutationSyntaxSupport();
+			return dialect.getCteSupport().supports( CteSupport.MutationFeature.RETURNING_INTO_CTE )
+					|| syntax.supports( MutationKind.INSERT, MutationSyntaxCapability.CHANGE_TABLE_IN_INSERT )
+					|| syntax.supports( MutationKind.INSERT, MutationSyntaxCapability.OUTPUT_INTO );
+		}
+	}
+
+	public static class SupportsAtomicPooledInsertLogging implements DialectFeatureCheck {
+		@Override
+		public boolean apply(Dialect dialect) {
+			return dialect.getCteSupport().supports( CteSupport.MutationFeature.RETURNING_INTO_CTE )
+						&& dialect.getSequenceSupport().supportsConditionalNextValueInCte()
+					|| dialect.getSequenceSupport().supportsNextValueInWindowFunction()
+						&& dialect.getMutationSyntaxSupport()
+								.supports( MutationKind.INSERT, MutationSyntaxCapability.CHANGE_TABLE_IN_INSERT );
+		}
+	}
+
+	public static class SupportsAtomicUpdateLogging implements DialectFeatureCheck {
+		@Override
+		public boolean apply(Dialect dialect) {
+			return dialect.getCteSupport().supports( CteSupport.MutationFeature.RETURNING_INTO_INSERT )
+					|| dialect.getMutationSyntaxSupport()
+							.supports( MutationKind.UPDATE, MutationSyntaxCapability.CHANGE_TABLE_IN_INSERT )
+					|| dialect.getMutationSyntaxSupport()
+							.supports( MutationKind.UPDATE, MutationSyntaxCapability.OUTPUT_INTO );
 		}
 	}
 

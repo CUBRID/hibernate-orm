@@ -4,6 +4,7 @@ import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.internal.util.MutableObject;
 import org.hibernate.metamodel.MappingMetamodel;
 import org.hibernate.metamodel.mapping.MappingModelExpressible;
+import org.hibernate.metamodel.mapping.SelectableMapping;
 import org.hibernate.persister.entity.EntityPersister;
 import org.hibernate.query.spi.DomainQueryExecutionContext;
 import org.hibernate.query.spi.QueryOptions;
@@ -11,6 +12,7 @@ import org.hibernate.query.sqm.internal.CacheableSqmInterpretation;
 import org.hibernate.query.sqm.internal.DomainParameterXref;
 import org.hibernate.query.sqm.internal.SqmUtil;
 import org.hibernate.query.sqm.mutation.internal.MatchingIdSelectionHelper;
+import org.hibernate.query.sqm.mutation.internal.MutationTranslation;
 import org.hibernate.query.sqm.mutation.spi.MultiTableHandler;
 import org.hibernate.query.sqm.spi.SqmParameterMappingModelResolutionAccess;
 import org.hibernate.query.sqm.tree.spi.SqmDeleteOrUpdateStatement;
@@ -19,6 +21,7 @@ import org.hibernate.sql.ast.spi.query.select.SelectStatement;
 import org.hibernate.sql.exec.spi.JdbcParameterBindings;
 import org.hibernate.sql.exec.spi.JdbcSelect;
 
+import java.util.List;
 
 /**
  * DeleteHandler for the in-line strategy
@@ -49,8 +52,30 @@ public abstract class AbstractInlineHandler implements MultiTableHandler {
 				sqmStatement,
 				domainParameterXref,
 				context,
-				firstJdbcParameterBindingsConsumer
+				firstJdbcParameterBindingsConsumer,
+				optionalTableKeys( sqmStatement, entityDescriptor )
 		);
+	}
+
+	AbstractInlineHandler(
+			MatchingIdRestrictionProducer matchingIdsPredicateProducer,
+			MutationTranslation translation,
+			DomainQueryExecutionContext context,
+			MutableObject<JdbcParameterBindings> firstBindings
+	) {
+		this.entityDescriptor = translation.converter().getMutatingEntityDescriptor().getEntityPersister();
+		this.domainParameterXref = translation.parameters().xref();
+		this.matchingIdsPredicateProducer = matchingIdsPredicateProducer;
+		this.matchingIdsInterpretation = MatchingIdSelectionHelper.createMatchingIdsSelect(
+				translation,
+				context,
+				firstBindings,
+				optionalTableKeys( translation.statement(), entityDescriptor )
+		);
+	}
+
+	List<SelectableMapping> optionalTableKeys(SqmDeleteOrUpdateStatement<?> statement, EntityPersister entity) {
+		return List.of();
 	}
 
 	@Override

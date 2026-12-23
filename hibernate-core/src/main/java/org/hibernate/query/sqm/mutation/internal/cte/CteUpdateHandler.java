@@ -8,6 +8,7 @@ import java.util.function.BiConsumer;
 import org.hibernate.boot.model.naming.Identifier;
 import org.hibernate.boot.model.relational.QualifiedNameParser;
 import org.hibernate.dialect.Dialect;
+import org.hibernate.dialect.sql.ast.spi.CteSupport;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.internal.util.MutableObject;
 import org.hibernate.internal.util.collections.CollectionHelper;
@@ -20,10 +21,10 @@ import org.hibernate.query.spi.DomainQueryExecutionContext;
 import org.hibernate.query.sqm.ComparisonOperator;
 import org.hibernate.query.sqm.internal.DomainParameterXref;
 import org.hibernate.query.sqm.mutation.internal.MultiTableSqmMutationConverter;
+import org.hibernate.query.sqm.mutation.internal.MutationTranslation;
 import org.hibernate.query.sqm.mutation.internal.UpdateHandler;
-import org.hibernate.query.sqm.tree.spi.expression.SqmParameter;
-import org.hibernate.query.sqm.tree.spi.update.SqmSetClause;
 import org.hibernate.query.sqm.tree.spi.update.SqmUpdateStatement;
+import org.hibernate.sql.ast.spi.query.from.SqlAstJoinType;
 import org.hibernate.sql.ast.spi.query.select.SqlSelection;
 import org.hibernate.sql.ast.spi.query.MutationStatement;
 import org.hibernate.sql.ast.spi.query.cte.CteContainer;
@@ -31,13 +32,13 @@ import org.hibernate.sql.ast.spi.query.cte.CteStatement;
 import org.hibernate.sql.ast.spi.query.cte.CteTable;
 import org.hibernate.sql.ast.spi.query.expression.ColumnReference;
 import org.hibernate.sql.ast.spi.query.expression.Expression;
-import org.hibernate.sql.ast.spi.query.expression.JdbcParameter;
 import org.hibernate.sql.ast.spi.query.expression.QueryLiteral;
 import org.hibernate.sql.ast.spi.query.expression.SqlTuple;
 import org.hibernate.sql.ast.spi.query.from.NamedTableReference;
 import org.hibernate.sql.ast.spi.query.from.TableGroup;
 import org.hibernate.sql.ast.spi.query.from.TableReference;
 import org.hibernate.sql.ast.spi.query.from.TableReferenceJoin;
+import org.hibernate.sql.ast.spi.query.insert.ConflictClause;
 import org.hibernate.sql.ast.spi.query.insert.InsertSelectStatement;
 import org.hibernate.sql.ast.spi.query.predicate.ComparisonPredicate;
 import org.hibernate.sql.ast.spi.query.predicate.ExistsPredicate;
@@ -70,15 +71,24 @@ public class CteUpdateHandler extends AbstractCteMutationHandler implements Upda
 		super( cteTable, sqmStatement, domainParameterXref, strategy, sessionFactory, context, firstJdbcParameterBindingsConsumer );
 	}
 
+	CteUpdateHandler(
+			CteTable cteTable,
+			MutationTranslation translation,
+			DomainQueryExecutionContext context,
+			MutableObject<JdbcParameterBindings> firstBindings
+	) {
+		super( cteTable, translation, context, firstBindings );
+	}
+
 	@Override
 	protected void addDmlCtes(
 			CteContainer statement,
 			CteStatement idSelectCte,
 			MultiTableSqmMutationConverter sqmConverter,
-			Map<SqmParameter<?>, List<JdbcParameter>> parameterResolutions,
-			SessionFactoryImplementor factory) {
+			List<Assignment> assignments,
+			SessionFactoryImplementor factory
+	) {
 		final TableGroup updatingTableGroup = sqmConverter.getMutatingTableGroup();
-		final SqmUpdateStatement<?> updateStatement = (SqmUpdateStatement<?>) getSqmStatement();
 		final EntityMappingType entityDescriptor = getEntityDescriptor();
 
 		final EntityPersister entityPersister = entityDescriptor.getEntityPersister();
@@ -93,16 +103,6 @@ public class CteUpdateHandler extends AbstractCteMutationHandler implements Upda
 				hierarchyRootTableName
 		);
 		assert hierarchyRootTableReference != null;
-
-		// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-		// visit the set-clause using our special converter, collecting
-		// information about the assignments
-		final SqmSetClause setClause = updateStatement.getSetClause();
-		final List<Assignment> assignments = sqmConverter.visitSetClause( setClause );
-		for ( Map.Entry<SqmParameter<?>, List<List<JdbcParameter>>> entry : sqmConverter.getJdbcParamsBySqmParam().entrySet() ) {
-			parameterResolutions.put( entry.getKey(), entry.getValue().get( entry.getValue().size() - 1 ) );
-		}
-		sqmConverter.addVersionedAssignment( assignments::add, updateStatement );
 
 		// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 		// cross-reference the TableReference by alias.  The TableGroup already
@@ -148,7 +148,10 @@ public class CteUpdateHandler extends AbstractCteMutationHandler implements Upda
 			assignmentsForTable.add( assignment );
 		}
 
-		// For nullable tables we have to also generate an insert CTE
+		final var cteSupport = factory.getJdbcServices().getDialect().getCteSupport();
+		final boolean upsert = cteSupport.supports( CteSupport.MutationFeature.SINGLE_MUTATION_PER_TABLE )
+				&& cteSupport.supports( CteSupport.MutationFeature.INSERT_CONFLICT );
+		// An inner join in the matching query already guarantees that the row exists.
 		for (int i = 0; i < entityPersister.getTableSpan(); i++) {
 			if ( entityPersister.isNullableTable( i ) ) {
 				final String tableExpression = entityPersister.getTableName( i );
@@ -158,7 +161,9 @@ public class CteUpdateHandler extends AbstractCteMutationHandler implements Upda
 						true
 				);
 				final List<Assignment> assignmentsForInsert = assignmentsByTable.get( updatingTableReference );
-				if ( assignmentsForInsert == null ) {
+				if ( assignmentsForInsert == null || updatingTableGroup.getTableReferenceJoins().stream()
+						.anyMatch( join -> join.getJoinedTableReference() == updatingTableReference
+								&& join.getJoinType() == SqlAstJoinType.INNER ) ) {
 					continue;
 				}
 				final String insertCteTableName = getInsertCteTableName( tableExpression );
@@ -214,13 +219,15 @@ public class CteUpdateHandler extends AbstractCteMutationHandler implements Upda
 						)
 				);
 
-				querySpec.applyPredicate(
-						new ExistsPredicate(
-								existsQuerySpec,
-								true,
-								factory.getTypeConfiguration().getBasicTypeForJavaType( Boolean.class )
-						)
-				);
+				if ( !upsert ) {
+					querySpec.applyPredicate(
+							new ExistsPredicate(
+									existsQuerySpec,
+									true,
+									factory.getTypeConfiguration().getBasicTypeForJavaType( Boolean.class )
+							)
+					);
+				}
 
 				// Collect the target column references from the key expressions
 				final List<ColumnReference> targetColumnReferences = new ArrayList<>( existsKeyColumns );
@@ -237,6 +244,23 @@ public class CteUpdateHandler extends AbstractCteMutationHandler implements Upda
 				final InsertSelectStatement dmlStatement = new InsertSelectStatement( dmlTableReference, existsKeyColumns );
 				dmlStatement.addTargetColumnReferences( targetColumnReferences.toArray( new ColumnReference[0] ) );
 				dmlStatement.setSourceSelectStatement( querySpec );
+				if ( upsert ) {
+					final var updates = new ArrayList<Assignment>();
+					for ( var assignment : assignmentsForInsert ) {
+						for ( var column : assignment.getAssignable().getColumnReferences() ) {
+							final var proposed = new ColumnReference(
+									"excluded",
+									column.getColumnExpression(),
+									false,
+									null,
+									column.getJdbcMapping()
+							);
+							updates.add( new Assignment( column, proposed ) );
+						}
+					}
+					dmlStatement.setConflictClause( new ConflictClause( null, List.of( keyColumns ), updates, null ) );
+					assignmentsByTable.remove( updatingTableReference );
+				}
 				statement.addCteStatement( new CteStatement( dmlResultCte, dmlStatement ) );
 			}
 		}

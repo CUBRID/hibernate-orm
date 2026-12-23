@@ -3,33 +3,31 @@ package org.hibernate.query.sqm.mutation.internal.temptable;
 import org.hibernate.dialect.sql.ast.spi.SqlAstTranslationRequest;
 
 import jakarta.annotation.Nullable;
+import org.hibernate.dialect.identity.spi.IdentityColumnSupport.IdentityInsertCommands;
 import org.hibernate.dialect.temptable.internal.TemporaryTable;
 import org.hibernate.dialect.temptable.spi.TemporaryTableStrategy;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 import org.hibernate.internal.util.MutableObject;
-import org.hibernate.metamodel.mapping.MappingModelExpressible;
 import org.hibernate.metamodel.mapping.SelectableConsumer;
-import org.hibernate.metamodel.mapping.SoftDeleteMapping;
-import org.hibernate.persister.entity.EntityPersister;
+import org.hibernate.persister.state.spi.EntityMutationQuerySupport;
+import org.hibernate.persister.state.spi.MutationLog;
+import org.hibernate.persister.state.spi.StatementMutationSupport;
 import org.hibernate.query.SemanticException;
 import org.hibernate.query.results.internal.TableGroupImpl;
 import org.hibernate.query.spi.DomainQueryExecutionContext;
 import org.hibernate.query.spi.QueryOptions;
-import org.hibernate.query.spi.QueryParameterImplementor;
 import org.hibernate.query.sqm.ComparisonOperator;
 import org.hibernate.query.sqm.internal.CacheableSqmInterpretation;
 import org.hibernate.query.sqm.internal.DomainParameterXref;
-import org.hibernate.query.sqm.internal.SqmUtil;
 import org.hibernate.query.sqm.mutation.internal.AbstractMutationHandler;
-import org.hibernate.query.sqm.mutation.internal.MultiTableSqmMutationConverter;
+import org.hibernate.query.sqm.mutation.internal.MutationTranslation;
 import org.hibernate.query.sqm.mutation.internal.TableKeyExpressionCollector;
 import org.hibernate.query.sqm.mutation.internal.UpdateHandler;
 import org.hibernate.query.sqm.mutation.spi.AfterUseAction;
-import org.hibernate.query.sqm.spi.SqmParameterMappingModelResolutionAccess;
-import org.hibernate.query.sqm.tree.spi.expression.SqmParameter;
 import org.hibernate.query.sqm.tree.spi.update.SqmUpdateStatement;
 import org.hibernate.dialect.sql.ast.spi.SqlAstTranslatorFactory;
+import org.hibernate.sql.ast.spi.query.MutationStatement;
 import org.hibernate.sql.ast.spi.query.select.SqlSelection;
 import org.hibernate.sql.ast.spi.query.expression.ColumnReference;
 import org.hibernate.sql.ast.spi.query.expression.Expression;
@@ -45,8 +43,7 @@ import org.hibernate.sql.ast.spi.query.insert.InsertSelectStatement;
 import org.hibernate.sql.ast.spi.query.predicate.ComparisonPredicate;
 import org.hibernate.sql.ast.spi.query.predicate.ExistsPredicate;
 import org.hibernate.sql.ast.spi.query.predicate.InSubQueryPredicate;
-import org.hibernate.sql.ast.spi.query.predicate.Predicate;
-import org.hibernate.sql.ast.spi.query.predicate.PredicateCollector;
+import org.hibernate.sql.ast.spi.query.predicate.NullnessPredicate;
 import org.hibernate.sql.ast.spi.query.select.QuerySpec;
 import org.hibernate.sql.ast.spi.query.select.SelectClause;
 import org.hibernate.sql.ast.spi.query.update.Assignment;
@@ -54,7 +51,6 @@ import org.hibernate.sql.ast.spi.query.update.UpdateStatement;
 import org.hibernate.sql.exec.spi.ExecutionContext;
 import org.hibernate.sql.exec.spi.JdbcOperationQueryMutation;
 import org.hibernate.sql.exec.spi.JdbcParameterBindings;
-import org.hibernate.sql.exec.spi.JdbcParametersList;
 import org.hibernate.sql.results.internal.SqlSelectionImpl;
 import org.jboss.logging.Logger;
 
@@ -70,13 +66,15 @@ import java.util.function.Supplier;
 import static org.hibernate.internal.util.collections.CollectionHelper.mapOfSize;
 import static org.hibernate.query.sqm.internal.SqmJdbcExecutionContextAdapter.omittingLockingAndPaging;
 import static org.hibernate.query.sqm.mutation.internal.MatchingIdSelectionHelper.matchingIdColumn;
+import static org.hibernate.query.sqm.mutation.internal.SqmMutationStrategyHelper.executeMutation;
 import static org.hibernate.query.sqm.mutation.internal.temptable.ExecuteWithTemporaryTableHelper.createIdTableSelectQuerySpec;
+import static org.hibernate.query.sqm.mutation.internal.temptable.ExecuteWithTemporaryTableHelper.createIdTableInsert;
 import static org.hibernate.query.sqm.mutation.internal.temptable.ExecuteWithTemporaryTableHelper.createMatchingIdsIntoIdTableInsert;
 import static org.hibernate.query.sqm.mutation.internal.temptable.ExecuteWithTemporaryTableHelper.createSessionUidParameter;
 import static org.hibernate.query.sqm.mutation.internal.temptable.ExecuteWithTemporaryTableHelper.performAfterTemporaryTableUseActions;
-import static org.hibernate.query.sqm.mutation.internal.temptable.ExecuteWithTemporaryTableHelper.performBeforeTemporaryTableUseActions;
+import static org.hibernate.query.sqm.mutation.internal.temptable.ExecuteWithTemporaryTableHelper.rowRestriction;
 import static org.hibernate.query.sqm.mutation.internal.temptable.ExecuteWithTemporaryTableHelper.saveIntoTemporaryTable;
-import static org.hibernate.sql.ast.spi.query.predicate.Predicate.combinePredicates;
+import static org.hibernate.query.sqm.mutation.internal.temptable.StateManagedTableMutationStrategy.matchingIdTable;
 
 /**
 * @author Steve Ebersole
@@ -87,16 +85,16 @@ public class TableBasedUpdateHandler
 	private static final Logger LOG = Logger.getLogger( TableBasedUpdateHandler.class );
 
 	private final TemporaryTable idTable;
-	private final TemporaryTableStrategy temporaryTableStrategy;
-	private final boolean forceDropAfterUse;
+	private final IdTableUse idTableUse;
 	private final Function<SharedSessionContractImplementor,String> sessionUidAccess;
-	private final DomainParameterXref domainParameterXref;
-	private final Map<QueryParameterImplementor<?>, Map<SqmParameter<?>, List<JdbcParametersList>>> jdbcParamsXref;
-	private final Map<SqmParameter<?>, MappingModelExpressible<?>> resolvedParameterMappingModelTypes;
+	private final MutationTranslation.Parameters parameters;
 	private final @Nullable JdbcParameter sessionUidParameter;
+	private final @Nullable MutationLogPlan logPlan;
 
 	private final CacheableSqmInterpretation<InsertSelectStatement, JdbcOperationQueryMutation> matchingIdsIntoIdTableInsert;
 	private final List<TableUpdater> tableUpdaters;
+	private final @Nullable EntityMutationQuerySupport mutationQuerySupport;
+	private final int[] assignedAttributes;
 
 	public TableBasedUpdateHandler(
 			SqmUpdateStatement<?> sqmUpdate,
@@ -107,72 +105,53 @@ public class TableBasedUpdateHandler
 			Function<SharedSessionContractImplementor, String> sessionUidAccess,
 			DomainQueryExecutionContext context,
 			MutableObject<JdbcParameterBindings> firstJdbcParameterBindingsConsumer) {
-		super( sqmUpdate, context.getSession().getSessionFactory() );
+		this(
+				MutationTranslation.translate( sqmUpdate, domainParameterXref, context ),
+				idTable,
+				temporaryTableStrategy,
+				forceDropAfterUse,
+				sessionUidAccess,
+				context,
+				firstJdbcParameterBindingsConsumer
+		);
+	}
+
+	TableBasedUpdateHandler(
+			MutationTranslation translation,
+			TemporaryTable idTable,
+			TemporaryTableStrategy temporaryTableStrategy,
+			boolean forceDropAfterUse,
+			Function<SharedSessionContractImplementor, String> sessionUidAccess,
+			DomainQueryExecutionContext context,
+			MutableObject<JdbcParameterBindings> firstJdbcParameterBindingsConsumer
+	) {
+		super( translation.statement(), context.getSession().getFactory() );
 		this.idTable = idTable;
-		this.temporaryTableStrategy  = temporaryTableStrategy;
-		this.forceDropAfterUse = forceDropAfterUse;
 		this.sessionUidAccess = sessionUidAccess;
-
 		this.sessionUidParameter = createSessionUidParameter( idTable, sessionUidAccess );
-		final var sessionFactory = getSessionFactory();
-		final var domainModel = sessionFactory.getMappingMetamodel();
-		final var entityDescriptor =
-				domainModel.getEntityDescriptor( sqmUpdate.getTarget().getEntityName() );
-
-		final String rootEntityName = entityDescriptor.getRootEntityName();
-		final var rootEntityDescriptor = domainModel.getEntityDescriptor( rootEntityName );
-
-		final String hierarchyRootTableName = rootEntityDescriptor.getTableName();
-
-		final var converterDelegate = new MultiTableSqmMutationConverter(
-				entityDescriptor,
-				sqmUpdate,
-				sqmUpdate.getTarget(),
-				domainParameterXref,
-				context.getQueryOptions(),
-				context.getSession().getLoadQueryInfluencers(),
-				context.getQueryParameterBindings(),
-				sessionFactory.getSqlTranslationEngine()
-		);
-
+		final var entityDescriptor = getEntityDescriptor();
+		final var converterDelegate = translation.converter();
 		final var updatingTableGroup = converterDelegate.getMutatingTableGroup();
-
-		final var hierarchyRootTableReference = updatingTableGroup.resolveTableReference(
-				updatingTableGroup.getNavigablePath(),
-				hierarchyRootTableName
-		);
-		assert hierarchyRootTableReference != null;
-
-		// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-		// visit the set-clause using our special converter, collecting
-		// information about the assignments
-
-		final var assignments = converterDelegate.visitSetClause( sqmUpdate.getSetClause() );
-		converterDelegate.addVersionedAssignment( assignments::add, sqmUpdate );
-
-		// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-		// visit the where-clause using our special converter, collecting information
-		// about the restrictions
-
-		final var predicateCollector = new PredicateCollector(
-				converterDelegate.visitWhereClause( sqmUpdate.getWhereClause() )
-		);
-
-		entityDescriptor.applyBaseRestrictions(
-				predicateCollector::applyPredicate,
-				updatingTableGroup,
-				true,
-				context.getSession().getLoadQueryInfluencers().getEnabledFilters(),
-				false,
-				null,
-				converterDelegate
-		);
-
-		converterDelegate.pruneTableGroupJoins();
+		final var assignments = translation.assignments();
+		mutationQuerySupport = entityDescriptor.getMutationQuerySupport();
+		assignedAttributes = translation.assignedAttributes();
+		logPlan = mutationQuerySupport instanceof MutationLog log
+				? MutationLogPlan.forIdTable(
+						log,
+						log.updateKind( entityDescriptor, assignedAttributes ),
+						idTable,
+						sessionUidParameter,
+						entityDescriptor
+				)
+				: null;
+		idTableUse = IdTableUse.forMutation( temporaryTableStrategy, forceDropAfterUse, logPlan );
+		parameters = translation.parameters();
+		final var jdbcParameterBindings = parameters.bind( context );
+		final var executionContext = omittingLockingAndPaging( context );
 
 		// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 		// cross-reference the TableReference by alias.  The TableGroup already
-		// cross-references it by name, bu the ColumnReference only has the alias
+		// cross-references it by name, but the ColumnReference only has the alias
 
 		final Map<String, TableReference> tableReferenceByAlias =
 				mapOfSize( updatingTableGroup.getTableReferenceJoins().size() + 1 );
@@ -181,34 +160,8 @@ public class TableBasedUpdateHandler
 			collectTableReference( updatingTableGroup.getTableReferenceJoins().get( i ), tableReferenceByAlias::put );
 		}
 
-		final var softDeleteMapping = entityDescriptor.getSoftDeleteMapping();
-		final var suppliedPredicate =
-				suppliedPredicate( softDeleteMapping, updatingTableGroup, entityDescriptor, predicateCollector );
-
 		final Map<TableReference, List<Assignment>> assignmentsByTable =
 				mapOfSize( updatingTableGroup.getTableReferenceJoins().size() + 1 );
-
-		this.domainParameterXref = domainParameterXref;
-		this.jdbcParamsXref = SqmUtil.generateJdbcParamsXref( domainParameterXref, converterDelegate );
-		this.resolvedParameterMappingModelTypes =
-				converterDelegate.getSqmParameterMappingModelExpressibleResolutions();
-
-		final var jdbcParameterBindings = SqmUtil.createJdbcParameterBindings(
-				context.getQueryParameterBindings(),
-				domainParameterXref,
-				jdbcParamsXref,
-				new SqmParameterMappingModelResolutionAccess() {
-					@Override @SuppressWarnings("unchecked")
-					public <T> MappingModelExpressible<T> getResolvedMappingModelType(SqmParameter<T> parameter) {
-						return (MappingModelExpressible<T>) resolvedParameterMappingModelTypes.get( parameter );
-					}
-				},
-				context.getSession()
-		);
-
-
-		// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-		// segment the assignments by table-reference
 
 		for ( int i = 0; i < assignments.size(); i++ ) {
 			final var assignment = assignments.get( i );
@@ -227,14 +180,12 @@ public class TableBasedUpdateHandler
 					.add( assignment );
 		}
 
-		final var executionContext = omittingLockingAndPaging( context );
-		this.matchingIdsIntoIdTableInsert = createMatchingIdsIntoIdTableInsert(
+		final var idTableInsert = createIdTableInsert(
 				converterDelegate,
-				suppliedPredicate,
+				translation.restriction(),
 				idTable,
 				sessionUidParameter,
-				jdbcParameterBindings,
-				executionContext
+				logPlan
 		);
 
 		final var idTableSubQuery = createIdTableSelectQuerySpec(
@@ -245,57 +196,33 @@ public class TableBasedUpdateHandler
 		);
 		final ArrayList<TableUpdater> tableUpdaters = new ArrayList<>();
 		entityDescriptor.visitConstraintOrderedTables(
-				(tableExpression, tableKeyColumnVisitationSupplier) -> tableUpdaters.add(
-						createTableUpdater(
-								updatingTableGroup,
-								tableExpression,
-								tableKeyColumnVisitationSupplier,
-								assignmentsByTable,
-								idTableSubQuery,
-								jdbcParameterBindings,
-								executionContext
-						)
+				(tableExpression, tableKeyColumnVisitationSupplier) -> addTableUpdaters(
+						updatingTableGroup,
+						tableExpression,
+						tableKeyColumnVisitationSupplier,
+						assignmentsByTable,
+						translation.implicitVersion(),
+						idTableInsert,
+						idTableSubQuery,
+						jdbcParameterBindings,
+						executionContext,
+						tableUpdaters
 				)
+		);
+		// A state-management strategy may have added projections to the id table insert.
+		this.matchingIdsIntoIdTableInsert = createMatchingIdsIntoIdTableInsert(
+				converterDelegate,
+				idTableInsert,
+				jdbcParameterBindings,
+				executionContext
 		);
 		this.tableUpdaters = tableUpdaters;
 		firstJdbcParameterBindingsConsumer.set( jdbcParameterBindings );
 	}
 
-	private static Predicate suppliedPredicate(
-			SoftDeleteMapping softDeleteMapping,
-			TableGroup updatingTableGroup,
-			EntityPersister entityDescriptor,
-			PredicateCollector predicateCollector) {
-		if ( softDeleteMapping != null ) {
-			final var rootTableReference =
-					(NamedTableReference)
-							updatingTableGroup.resolveTableReference(
-									updatingTableGroup.getNavigablePath(),
-									entityDescriptor.getIdentifierTableDetails().getTableName()
-							);
-			return combinePredicates( predicateCollector.getPredicate(),
-					softDeleteMapping.createNonDeletedRestriction( rootTableReference ) );
-		}
-		else {
-			return predicateCollector.getPredicate();
-		}
-	}
-
 	@Override
 	public JdbcParameterBindings createJdbcParameterBindings(DomainQueryExecutionContext context) {
-		return SqmUtil.createJdbcParameterBindings(
-				context.getQueryParameterBindings(),
-				domainParameterXref,
-				jdbcParamsXref,
-				new SqmParameterMappingModelResolutionAccess() {
-					@Override
-					@SuppressWarnings("unchecked")
-					public <T> MappingModelExpressible<T> getResolvedMappingModelType(SqmParameter<T> parameter) {
-						return (MappingModelExpressible<T>) resolvedParameterMappingModelTypes.get( parameter );
-					}
-				},
-				context.getSession()
-		);
+		return parameters.bind( context );
 	}
 
 	@Override
@@ -305,7 +232,8 @@ public class TableBasedUpdateHandler
 		}
 		for ( var updater : tableUpdaters ) {
 			if ( updater.jdbcUpdate.dependsOnParameterBindings()
-				|| updater.jdbcInsert != null && updater.jdbcInsert.dependsOnParameterBindings() ) {
+					|| updater.jdbcInsert != null && updater.jdbcInsert.dependsOnParameterBindings()
+					|| updater.updateReplacedRows != null && updater.updateReplacedRows.dependsOnParameterBindings() ) {
 				return true;
 			}
 		}
@@ -319,6 +247,10 @@ public class TableBasedUpdateHandler
 		}
 		for ( var updater : tableUpdaters ) {
 			if ( !updater.jdbcUpdate.isCompatibleWith( jdbcParameterBindings, queryOptions ) ) {
+				return false;
+			}
+			if ( updater.updateReplacedRows != null
+					&& !updater.updateReplacedRows.isCompatibleWith( jdbcParameterBindings, queryOptions ) ) {
 				return false;
 			}
 			if ( updater.jdbcInsert != null
@@ -354,14 +286,17 @@ public class TableBasedUpdateHandler
 		return (NamedTableReference) tableReference;
 	}
 
-	private TableUpdater createTableUpdater(
+	private void addTableUpdaters(
 			TableGroup updatingTableGroup,
 			String tableExpression,
 			Supplier<Consumer<SelectableConsumer>> tableKeyColumnVisitationSupplier,
 			Map<TableReference, List<Assignment>> assignmentsByTable,
+			@Nullable Assignment implicitVersion,
+			InsertSelectStatement idTableInsert,
 			QuerySpec idTableSubQuery,
 			JdbcParameterBindings firstJdbcParameterBindings,
-			ExecutionContext executionContext) {
+			ExecutionContext executionContext,
+			List<TableUpdater> updaters) {
 
 		// update `updatingTableReference`
 		// set ...
@@ -373,10 +308,10 @@ public class TableBasedUpdateHandler
 				true
 		);
 
-		final var assignments = assignmentsByTable.get( updatingTableReference );
-		if ( assignments == null || assignments.isEmpty() ) {
-			// no assignments for this table - skip it
-			return null;
+		final var assignments = assignmentsByTable.getOrDefault( updatingTableReference, List.of() );
+		// A replacement revision also copies the tables with no assigned attributes.
+		if ( assignments.isEmpty() && !( mutationQuerySupport instanceof StatementMutationSupport ) ) {
+			return;
 		}
 
 		final var dmlTableReference =
@@ -389,28 +324,95 @@ public class TableBasedUpdateHandler
 		final var keyExpression =
 				resolveMutatingTableKeyExpression( dmlTableReference,
 						tableKeyColumnVisitationSupplier );
-		return new TableUpdater(
-				createTableUpdate(
-						idTableSubQuery,
-						executionContext,
-						assignments,
+		final boolean optional = isTableOptional( tableExpression );
+		final var marker = optional ? idTable.getOptionalTableKey( tableExpression ) : null;
+		final QuerySpec existingIds;
+		final QuerySpec missingIds;
+		if ( marker == null ) {
+			existingIds = idTableSubQuery;
+			missingIds = null;
+		}
+		else {
+			final var keyColumn = keyExpression instanceof SqlTuple tuple
+					? tuple.getExpressions().get( 0 )
+					: keyExpression;
+			ExecuteWithTemporaryTableHelper.addInsertSelection(
+					idTableInsert,
+					new ColumnReference(
+							idTableInsert.getTargetTable(),
+							marker.getColumnName(),
+							false,
+							null,
+							marker.getJdbcMapping()
+					),
+					keyColumn
+			);
+			final var staged = new ColumnReference(
+					TemporaryTable.DEFAULT_ALIAS,
+					marker.getColumnName(),
+					false,
+					null,
+					marker.getJdbcMapping()
+			);
+			existingIds = makeInsertSourceSelectQuerySpec( idTableSubQuery ).asSubQuery();
+			existingIds.applyPredicate( new NullnessPredicate( staged, true ) );
+			missingIds = makeInsertSourceSelectQuerySpec( idTableSubQuery );
+			missingIds.applyPredicate( new NullnessPredicate( staged ) );
+		}
+		final var update = new UpdateStatement(
+				dmlTableReference,
+				assignments,
+				rowRestriction(
+						getEntityDescriptor(),
 						dmlTableReference,
-						sqlAstTranslatorFactory,
-						firstJdbcParameterBindings,
-						keyExpression
-				),
-				isTableOptional( tableExpression ) ? createTableInsert(
-						tableExpression,
-						dmlTableReference,
-						keyExpression,
-						tableKeyColumnVisitationSupplier,
-						idTableSubQuery,
-						assignments,
-						sqlAstTranslatorFactory,
-						firstJdbcParameterBindings,
-						executionContext
-				) : null
+						new InSubQueryPredicate( keyExpression, existingIds, false )
+				)
 		);
+		final var factory = executionContext.getSession().getFactory();
+		final var plan = !( mutationQuerySupport instanceof StatementMutationSupport direct ) || optional ? null
+				: direct.interpretTableUpdate(
+						getEntityDescriptor(),
+						assignedAttributes,
+						update,
+						implicitVersion,
+						idTableInsert,
+						idTableSubQuery
+				);
+		if ( plan == null && assignments.isEmpty() ) {
+			return;
+		}
+		final Function<MutationStatement, JdbcOperationQueryMutation> translate = statement ->
+				sqlAstTranslatorFactory.buildTranslator( new SqlAstTranslationRequest.QueryMutation( factory, statement ) )
+						.translate( firstJdbcParameterBindings, executionContext.getQueryOptions() );
+		if ( plan == null ) {
+			updaters.add( new TableUpdater(
+					translate.apply( update ),
+					optional ? createTableInsert(
+							tableExpression,
+							dmlTableReference,
+							keyExpression,
+							tableKeyColumnVisitationSupplier,
+							idTableSubQuery,
+							missingIds,
+							assignments,
+							sqlAstTranslatorFactory,
+							firstJdbcParameterBindings,
+							executionContext
+					) : null
+			) );
+		}
+		else {
+			final var commands = getEntityDescriptor().getGenerator().requiresIdentityColumn()
+					? factory.getJdbcServices().getDialect().getIdentityColumnSupport()
+							.getExplicitIdentityInsertCommands( tableExpression )
+					: null;
+			updaters.add( new TableUpdater(
+					translate.apply( plan.update() ),
+					translate.apply( plan.insert() ),
+					translate.apply( plan.updateReplacedRows() ),
+					commands
+			) );
+		}
 	}
 
 	protected boolean isTableOptional(String tableExpression) {
@@ -430,42 +432,30 @@ public class TableBasedUpdateHandler
 			Expression targetTableKeyExpression,
 			Supplier<Consumer<SelectableConsumer>> tableKeyColumnVisitationSupplier,
 			QuerySpec idTableSubQuery,
+			@Nullable QuerySpec missingIds,
 			List<Assignment> assignments,
 			SqlAstTranslatorFactory sqlAstTranslatorFactory,
 			JdbcParameterBindings firstJdbcParameterBindings,
 			ExecutionContext executionContext) {
 
 		final var sessionFactory = executionContext.getSession().getFactory();
-		// Execute a query in the form -
-		//
-		// insert into <target> (...)
-		// 		select ...
-		// 		from <id-table> temptable_
-		// 		where not exists (
-		// 			select 1
-		//			from <target> dml_
-		//			where dml_.<key> = temptable_.<key>
-		// 		)
-
-		// Create a new QuerySpec for the "insert source" select query.  This
-		// is mostly a copy of the incoming `idTableSubQuery` along with the
-		// NOT-EXISTS predicate
-		final var insertSourceSelectQuerySpec = makeInsertSourceSelectQuerySpec( idTableSubQuery );
-
-		// create the `select 1 ...` sub-query and apply the not-exists predicate
-		insertSourceSelectQuerySpec.applyPredicate(
-				new ExistsPredicate(
-						createExistsSubQuerySpec(
-								targetTableExpression,
-								tableKeyColumnVisitationSupplier,
-								idTableSubQuery,
-								sessionFactory
-						),
-						true,
-						sessionFactory.getTypeConfiguration()
-								.getBasicTypeForJavaType( Boolean.class )
-				)
-		);
+		final var insertSourceSelectQuerySpec = missingIds == null
+				? makeInsertSourceSelectQuerySpec( idTableSubQuery )
+				: missingIds;
+		if ( missingIds == null ) {
+			insertSourceSelectQuerySpec.applyPredicate(
+					new ExistsPredicate(
+							createExistsSubQuerySpec(
+									targetTableExpression,
+									tableKeyColumnVisitationSupplier,
+									idTableSubQuery,
+									sessionFactory
+							),
+							true,
+							sessionFactory.getTypeConfiguration().getBasicTypeForJavaType( Boolean.class )
+					)
+			);
+		}
 
 		// Collect the target column references from the key expressions
 		final List<ColumnReference> targetColumnReferences = new ArrayList<>();
@@ -542,21 +532,6 @@ public class TableBasedUpdateHandler
 		return idTableQuerySpec;
 	}
 
-	private JdbcOperationQueryMutation createTableUpdate(
-			QuerySpec idTableSubQuery,
-			ExecutionContext executionContext,
-			List<Assignment> assignments,
-			NamedTableReference dmlTableReference,
-			SqlAstTranslatorFactory sqlAstTranslatorFactory,
-			JdbcParameterBindings firstJdbcParameterBindings,
-			Expression keyExpression) {
-		final var sqlAst =
-				new UpdateStatement( dmlTableReference, assignments,
-						new InSubQueryPredicate( keyExpression, idTableSubQuery, false ) );
-		return sqlAstTranslatorFactory.buildTranslator( new SqlAstTranslationRequest.QueryMutation( executionContext.getSession().getFactory(), sqlAst ) )
-				.translate( firstJdbcParameterBindings, executionContext.getQueryOptions() );
-	}
-
 	protected Expression resolveMutatingTableKeyExpression(
 			NamedTableReference dmlTableReference,
 			Supplier<Consumer<SelectableConsumer>> tableKeyColumnVisitationSupplier) {
@@ -604,11 +579,10 @@ public class TableBasedUpdateHandler
 		}
 
 		final var executionContext = omittingLockingAndPaging( context );
-		performBeforeTemporaryTableUseActions(
-				idTable,
-				temporaryTableStrategy,
-				executionContext
-		);
+		if ( logPlan != null ) {
+			logPlan.beforeMutation( executionContext );
+		}
+		idTableUse.prepare( idTable, getEntityDescriptor(), executionContext );
 
 		try {
 			final int rows = saveIntoTemporaryTable(
@@ -616,6 +590,17 @@ public class TableBasedUpdateHandler
 					jdbcParameterBindings,
 					executionContext
 			);
+			if ( rows == 0 && mutationQuerySupport != null ) {
+				return 0;
+			}
+			final var support = mutationQuerySupport;
+			final var matchingIds = support instanceof StatementMutationSupport
+					? matchingIdTable( idTable, sessionUidAccess )
+					: null;
+			final var session = executionContext.getSession();
+			if ( support instanceof StatementMutationSupport direct ) {
+				direct.beforeUpdate( getEntityDescriptor(), matchingIds, assignedAttributes, session );
+			}
 			for ( var tableUpdater : tableUpdaters ) {
 				updateTable(
 						tableUpdater,
@@ -623,6 +608,12 @@ public class TableBasedUpdateHandler
 						jdbcParameterBindings,
 						executionContext
 				);
+			}
+			if ( support instanceof StatementMutationSupport direct ) {
+				direct.afterUpdate( getEntityDescriptor(), matchingIds, assignedAttributes, session );
+			}
+			else if ( logPlan != null ) {
+				logPlan.afterMutation( executionContext );
 			}
 			return rows;
 		}
@@ -641,36 +632,59 @@ public class TableBasedUpdateHandler
 			int expectedUpdateCount,
 			JdbcParameterBindings jdbcParameterBindings,
 			ExecutionContext executionContext) {
-		if ( tableUpdater != null ) {
-			final int updateCount =
-					executeMutation( tableUpdater.jdbcUpdate, jdbcParameterBindings, executionContext );
-			if ( updateCount != expectedUpdateCount ) {// If the table is optional, execute an insert
-				if ( tableUpdater.jdbcInsert != null ) {
-					final int insertCount =
-							executeMutation( tableUpdater.jdbcInsert, jdbcParameterBindings, executionContext );
-					assert insertCount + updateCount == expectedUpdateCount;
-				}
-			}
-			// Else we are done when the update count matches
+		if ( tableUpdater.updateReplacedRows != null ) {
+			final int inserted = insertReplacements( tableUpdater, jdbcParameterBindings, executionContext );
+			final var update = inserted == expectedUpdateCount && inserted > 0
+					? tableUpdater.updateReplacedRows
+					: tableUpdater.jdbcUpdate;
+			executeMutation( update, jdbcParameterBindings, executionContext );
 		}
-		// Else no assignments for this table - skip it
+		else {
+			final int updated = executeMutation( tableUpdater.jdbcUpdate, jdbcParameterBindings, executionContext );
+			if ( updated != expectedUpdateCount && tableUpdater.jdbcInsert != null ) {
+				// Insert missing rows of an optional table.
+				final int inserted = executeMutation( tableUpdater.jdbcInsert, jdbcParameterBindings, executionContext );
+				assert inserted + updated == expectedUpdateCount;
+			}
+		}
 	}
 
-	private int executeMutation(JdbcOperationQueryMutation jdbcUpdate, JdbcParameterBindings jdbcParameterBindings, ExecutionContext executionContext) {
-		return executionContext.getSession().getFactory().getJdbcServices()
-				.getJdbcMutationExecutor().execute(
-						jdbcUpdate,
-						jdbcParameterBindings,
-						sql -> executionContext.getSession().getJdbcCoordinator()
-								.getStatementPreparer().prepareStatement( sql ),
-						(integer, preparedStatement) -> {},
-						executionContext
-				);
+	private int insertReplacements(
+			TableUpdater tableUpdater,
+			JdbcParameterBindings bindings,
+			ExecutionContext context) {
+		final var insert = tableUpdater.jdbcInsert;
+		assert insert != null;
+		final var commands = tableUpdater.identityInsertCommands;
+		if ( commands == null ) {
+			return executeMutation( insert, bindings, context );
+		}
+		final var session = context.getSession();
+		executeCommand( commands.enable(), session );
+		try {
+			return executeMutation( insert, bindings, context );
+		}
+		finally {
+			executeCommand( commands.disable(), session );
+		}
+	}
+
+	private static void executeCommand(String command, SharedSessionContractImplementor session) {
+		session.doWork( connection -> {
+			try ( var statement = connection.createStatement() ) {
+				statement.execute( command );
+			}
+		} );
 	}
 
 	protected record TableUpdater(
 			JdbcOperationQueryMutation jdbcUpdate,
-			@Nullable JdbcOperationQueryMutation jdbcInsert) {
+			@Nullable JdbcOperationQueryMutation jdbcInsert,
+			@Nullable JdbcOperationQueryMutation updateReplacedRows,
+			@Nullable IdentityInsertCommands identityInsertCommands) {
+		protected TableUpdater(JdbcOperationQueryMutation jdbcUpdate, @Nullable JdbcOperationQueryMutation jdbcInsert) {
+			this( jdbcUpdate, jdbcInsert, null, null );
+		}
 	}
 
 	// For Hibernate reactive
@@ -680,7 +694,7 @@ public class TableBasedUpdateHandler
 
 	// For Hibernate reactive
 	protected AfterUseAction getAfterUseAction() {
-		return forceDropAfterUse ? AfterUseAction.DROP : temporaryTableStrategy.getTemporaryTableAfterUseAction();
+		return idTableUse.afterUse();
 	}
 
 	// For Hibernate reactive
@@ -690,7 +704,7 @@ public class TableBasedUpdateHandler
 
 	// For Hibernate reactive
 	protected TemporaryTableStrategy getTemporaryTableStrategy() {
-		return temporaryTableStrategy;
+		return idTableUse.strategy();
 	}
 
 	// For Hibernate reactive

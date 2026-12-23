@@ -19,9 +19,14 @@ import jakarta.persistence.criteria.CriteriaUpdate;
 import jakarta.persistence.criteria.Root;
 import org.hibernate.annotations.OnDelete;
 import org.hibernate.annotations.OnDeleteAction;
+import org.hibernate.dialect.H2Dialect;
+import org.hibernate.dialect.OracleDialect;
+import org.hibernate.exception.ConstraintViolationException;
+import org.hibernate.testing.jdbc.CollectingStatementObserver;
 import org.hibernate.testing.orm.junit.DialectFeatureChecks;
 import org.hibernate.testing.orm.junit.DomainModel;
 import org.hibernate.testing.orm.junit.Jira;
+import org.hibernate.testing.orm.junit.RequiresDialect;
 import org.hibernate.testing.orm.junit.RequiresDialectFeature;
 import org.hibernate.testing.orm.junit.SessionFactory;
 import org.hibernate.testing.orm.junit.SessionFactoryScope;
@@ -30,12 +35,21 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.Serializable;
+import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.UnaryOperator;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.hibernate.orm.test.locking.ConcurrencyTestSupport.assertLockConflict;
+import static org.hibernate.orm.test.locking.ConcurrencyTestSupport.boundedLockWait;
+import static org.hibernate.orm.test.locking.ConcurrencyTestSupport.supportsNativeLockWait;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * @author Vlad Mihalcea
@@ -58,7 +72,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 				AbstractMutationStrategyIdTest.Cat.class
 		}
 )
-@SessionFactory
+@SessionFactory(useCollectingStatementObserver = true)
 public abstract class AbstractMutationStrategyIdTest {
 
 	@BeforeEach
@@ -110,15 +124,137 @@ public abstract class AbstractMutationStrategyIdTest {
 	}
 
 	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-3352")
 	public void testUpdate(SessionFactoryScope scope) {
 		scope.inTransaction( session -> {
+			final var observer = scope.getCollectingStatementObserver();
+			observer.clear();
 			int updateCount = session.createMutationQuery( "update Person set name = :name where employed = :employed" )
 					.setParameter( "name", "John Doe" )
 					.setParameter( "employed", true )
 					.executeUpdate();
 
 			assertThat( updateCount ).isEqualTo( entityCount() );
+			assertDirectUpdate( observer );
+
+			observer.clear();
+			assertThat( session.createMutationQuery( "update Person set name = 'Everyone'" ).executeUpdate() )
+					.isEqualTo( 2 * entityCount() );
+			assertDirectUpdate( observer );
 		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-3352")
+	void updateWithTreatRestriction(SessionFactoryScope scope) {
+		scope.inTransaction( session -> {
+			assertThat( session.createMutationQuery(
+					"update Person p set p.name = 'Fellow' where treat(p as Engineer).fellow = true"
+			).executeUpdate() ).isEqualTo( entityCount() / 2 );
+			assertThat( session.createSelectionQuery(
+					"select count(*) from Engineer where fellow = true and name = 'Fellow'",
+					Long.class
+			).getSingleResult() ).isEqualTo( entityCount() / 2 );
+		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-3352")
+	void updateWithTreatInDisjunction(SessionFactoryScope scope) {
+		scope.inTransaction( session -> {
+			// The doctor matches only the second branch of the disjunction.
+			assertThat( session.createMutationQuery(
+					"update Person p set p.name = 'Staff' where treat(p as Engineer).fellow = true or p.id = 1"
+			).executeUpdate() ).isEqualTo( entityCount() / 2 + 1 );
+			assertThat( session.find( Doctor.class, 1 ).getName() ).isEqualTo( "Staff" );
+		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-3352")
+	void updateJoiningTreatedRoot(SessionFactoryScope scope) {
+		scope.inTransaction( session -> {
+			assertThat( session.createMutationQuery(
+					"update Vehicle v join treat(v as Truck).drivers d set v.name = 'Delivery' where d = 'a'"
+			).executeUpdate() ).isOne();
+			assertThat( session.createSelectionQuery(
+					"select id from Vehicle where name = 'Delivery'",
+					Integer.class
+			).getResultList() ).containsExactly( 1 );
+		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-3352")
+	void updateRestrictedByJoin(SessionFactoryScope scope) {
+		scope.inTransaction( session -> {
+			// The join alone restricts the update, even though neither SET nor WHERE refers to the clinic.
+			assertThat( session.createMutationQuery(
+					"update Person p join Clinic c on c.id = p.id set p.name = 'Staff'"
+			).executeUpdate() ).isEqualTo( 2 );
+			assertThat( session.createSelectionQuery(
+					"select id from Person where name = 'Staff' order by id",
+					Integer.class
+			).getResultList() ).containsExactly( 1, 2 );
+		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-3352")
+	void updateWithMultipleMatchingJoinRows(SessionFactoryScope scope) {
+		scope.inTransaction( session -> {
+			// Both phone numbers belong to the same clinic.
+			assertThat( session.createMutationQuery(
+					"update Clinic c join c.phones p set c.name = 'Hospital' where p in ('222', '333')"
+			).executeUpdate() ).isOne();
+			assertThat( session.createSelectionQuery(
+					"select name from Clinic order by id",
+					String.class
+			).getResultList() ).containsExactly( "Clinic", "Hospital" );
+		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-3352")
+	void updateWithOptionalSecondaryTable(SessionFactoryScope scope) {
+		scope.inTransaction( session -> {
+			final var observer = scope.getCollectingStatementObserver();
+			final var update = session.createMutationQuery( "update Clinic set name = lower(name) where id = :id" );
+			for ( int id = 1; id <= 2; id++ ) {
+				observer.clear();
+				assertThat( update.setParameter( "id", id ).executeUpdate() ).isOne();
+				assertDirectUpdate( observer );
+			}
+			// A restriction on the secondary table still needs the join.
+			assertThat( session.createMutationQuery(
+					"update Clinic set name = 'Hospital' where name = 'clinic' and city = :city"
+			).setParameter( "city", "Berlin" ).executeUpdate() ).isOne();
+			assertThat( session.createSelectionQuery(
+					"select name from Clinic order by id",
+					String.class
+			).getResultList() )
+					.containsExactly( "clinic", "Hospital" );
+		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-3352")
+	void updateInheritedAttributeOfSubclass(SessionFactoryScope scope) {
+		scope.inTransaction( session -> {
+			assertThat( session.createMutationQuery( "update Engineer set name = 'Engineer'" ).executeUpdate() )
+					.isEqualTo( entityCount() );
+			assertThat( session.createSelectionQuery(
+					"select count(*) from Doctor where name is not null",
+					Long.class
+			).getSingleResult() ).isZero();
+		} );
+	}
+
+	private static void assertDirectUpdate(CollectingStatementObserver observer) {
+		observer.assertQueries().hasSize( 1 );
+		observer.assertQuery( 0 ).startsWithIgnoringCase( "update " )
+				.doesNotContainIgnoringCase( "select " )
+				.doesNotContainIgnoringCase( " join " );
 	}
 
 	@Test
@@ -135,6 +271,124 @@ public abstract class AbstractMutationStrategyIdTest {
 
 			assertThat( updateCount ).isEqualTo( entityCount() );
 		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21514")
+	@RequiresDialect(H2Dialect.class)
+	@RequiresDialect(OracleDialect.class)
+	void concurrentSecondaryTableInsert(SessionFactoryScope scope) {
+		final var factory = scope.getSessionFactory();
+		final var competed = new AtomicBoolean();
+		final UnaryOperator<String> inspector = sql -> {
+			final var statement = sql.toLowerCase( Locale.ROOT );
+			if ( ( statement.startsWith( "update clinicaddress " ) || statement.startsWith( "insert into clinicaddress" ) )
+					&& competed.compareAndSet( false, true ) ) {
+				factory.inTransaction( other -> assertThat( other.createNativeMutationQuery(
+						"insert into ClinicAddress (clinic_id,city) values (1,'London')"
+				).executeUpdate() ).isOne() );
+			}
+			return sql;
+		};
+		try ( var session = factory.withOptions().statementInspector( inspector ).openSession() ) {
+			// Both transactions saw an absent row. The primary key must arbitrate
+			// their inserts, even if the other transaction commits before our first write.
+			assertThatThrownBy( () -> session.inTransaction( tx -> session.createMutationQuery(
+					"update Clinic set name = 'Hospital', city = 'Paris' where id = 1 and city is null"
+			).executeUpdate() ) ).isInstanceOf( ConstraintViolationException.class );
+		}
+		assertThat( competed ).isTrue();
+		scope.inSession( session -> {
+			final var row = session.createSelectionQuery(
+					"select name, city from Clinic where id = 1",
+					Object[].class
+			).getSingleResult();
+			assertThat( row ).containsExactly( "Clinic", "London" );
+		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21514")
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsMutationLocking.class)
+	void lockRowUsedOnlyByPredicate(SessionFactoryScope scope) {
+		// The UPDATE itself only locks Clinic. Only the identifier selection
+		// could have locked the row in ClinicAddress, and vice versa.
+		checkMutationLock(
+				scope,
+				"update Clinic set name = 'Hospital' where city = :value",
+				"Berlin",
+				"ClinicAddress",
+				"city",
+				"clinic_id = 2"
+		);
+		checkMutationLock(
+				scope,
+				"update Clinic set city = 'Paris' where name = :value",
+				"Hospital",
+				"Clinic",
+				"name",
+				"id = 2"
+		);
+	}
+
+	protected static void checkMutationLock(
+			SessionFactoryScope scope,
+			String hql,
+			Object value,
+			String table,
+			String column,
+			String restriction
+	) {
+		final var checked = new AtomicBoolean();
+		final UnaryOperator<String> inspector = sql -> {
+			// Probe after ID selection, before the first physical update or any DDL cleanup.
+			if ( sql.toLowerCase( Locale.ROOT ).startsWith( "update " ) && checked.compareAndSet( false, true ) ) {
+				assertLocked( scope, table, column, restriction );
+			}
+			return sql;
+		};
+		try (var session = scope.getSessionFactory().withOptions().statementInspector( inspector ).openSession()) {
+			session.inTransaction( tx -> {
+				assertThat( session.createMutationQuery( hql ).setParameter( "value", value ).executeUpdate() ).isOne();
+				if ( !checked.get() ) {
+					// A data-modifying CTE selects and updates in one statement.
+					assertLocked( scope, table, column, restriction );
+				}
+			} );
+		}
+	}
+
+	private static void assertLocked(
+			SessionFactoryScope scope,
+			String table,
+			String column,
+			String restriction
+	) {
+		final var factory = scope.getSessionFactory();
+		try ( var other = factory.openSession() ) {
+			final var transaction = other.beginTransaction();
+			try {
+				other.doWork( connection -> {
+					final boolean bounded = supportsNativeLockWait( factory );
+					final var sql = bounded
+							? "update " + table + " set " + column + " = " + column + " where " + restriction
+							: "select " + column + " from " + table + " where " + restriction + " for update nowait";
+					try ( var wait = bounded ? boundedLockWait( connection, factory ) : null;
+							var statement = connection.createStatement() ) {
+						statement.setQueryTimeout( 30 );
+						try {
+							assertLockConflict( assertThrows( SQLException.class, () -> statement.execute( sql ) ), factory );
+						}
+						finally {
+							connection.rollback();
+						}
+					}
+				} );
+			}
+			finally {
+				transaction.rollback();
+			}
+		}
 	}
 
 	@Test
@@ -550,6 +804,8 @@ public abstract class AbstractMutationStrategyIdTest {
 
 		@Id
 		private Integer id;
+
+		private String name;
 
 		public Vehicle() {
 		}

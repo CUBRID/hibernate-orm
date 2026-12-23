@@ -1,7 +1,11 @@
 package org.hibernate.orm.test.annotations.secondarytable;
 
+import java.util.ArrayList;
+
+import org.hibernate.annotations.SecondaryRow;
 import org.hibernate.cfg.AvailableSettings;
 
+import org.hibernate.testing.orm.junit.Jira;
 import org.hibernate.testing.orm.junit.JiraKey;
 import org.hibernate.testing.orm.junit.DomainModel;
 import org.hibernate.testing.orm.junit.ServiceRegistry;
@@ -30,6 +34,8 @@ import static org.hamcrest.MatcherAssert.assertThat;
 				ParentChildWithSameSecondaryTableTest.EntityA.class,
 				ParentChildWithSameSecondaryTableTest.EntityB.class,
 				ParentChildWithSameSecondaryTableTest.EntityC.class,
+				ParentChildWithSameSecondaryTableTest.JoinedParent.class,
+				ParentChildWithSameSecondaryTableTest.JoinedChild.class,
 		}
 )
 @SessionFactory
@@ -86,6 +92,31 @@ public class ParentChildWithSameSecondaryTableTest {
 					assertThat( entityC1.getAttrB(), is( notNullValue() ) );
 				}
 		);
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21512")
+	void deleteFromRoot(SessionFactoryScope scope) {
+		scope.inTransaction( session -> {
+			var parent = new EntityA();
+			parent.setId( 1L );
+			session.persist( parent );
+			for ( long id = 2; id <= 3; id++ ) {
+				var child = new EntityC();
+				child.setId( id );
+				child.setAttrB( "B" );
+				child.setAttrC( "C" );
+				session.persist( child );
+			}
+		} );
+		scope.inTransaction( session -> {
+			assertThat( session.createMutationQuery( "delete from EntityA where id = 2" ).executeUpdate(), is( 1 ) );
+			assertThat( session.find( EntityC.class, 3L ).getAttrC(), is( "C" ) );
+		} );
+		scope.inTransaction( session -> {
+			assertThat( session.createMutationQuery( "delete from EntityA" ).executeUpdate(), is( 2 ) );
+			assertThat( session.createNativeQuery( "select count(*) from TABLE_B", Long.class ).getSingleResult(), is( 0L ) );
+		} );
 	}
 
 	@Test
@@ -157,7 +188,13 @@ public class ParentChildWithSameSecondaryTableTest {
 	}
 
 	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21514")
 	public void testUpdate2(SessionFactoryScope scope) {
+		final var tables = new ArrayList<String>();
+		scope.getSessionFactory().getMappingMetamodel().getEntityDescriptor( EntityC.class )
+				.visitConstraintOrderedTables( (table, keys) -> tables.add( table ) );
+		assertThat( tables.size(), is( 2 ) );
+
 		scope.inTransaction(
 				session -> {
 					EntityC entityC = new EntityC();
@@ -169,8 +206,9 @@ public class ParentChildWithSameSecondaryTableTest {
 		);
 		scope.inTransaction(
 				session -> {
-					session.createMutationQuery( "update EntityC c set c.attrB = 'B', c.attrC = 'C'" )
+					final int count = session.createMutationQuery( "update EntityC c set c.attrB = 'B', c.attrC = 'C'" )
 							.executeUpdate();
+					assertThat( count, is( 1 ) );
 				}
 		);
 		scope.inTransaction(
@@ -199,6 +237,31 @@ public class ParentChildWithSameSecondaryTableTest {
 
 				}
 		);
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21523")
+	public void testInsertJoined(SessionFactoryScope scope) {
+		scope.inTransaction( session -> session.createMutationQuery(
+				"insert into JoinedChild(id, name, parentDetail, childDetail) values (1L, 'N', 'P', 'C')"
+		).executeUpdate() );
+		scope.inTransaction( session -> {
+			final var child = session.find( JoinedChild.class, 1L );
+			assertThat( child.name, is( "N" ) );
+			assertThat( child.parentDetail, is( "P" ) );
+			assertThat( child.childDetail, is( "C" ) );
+		} );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21523")
+	public void testInsertJoinedWithoutDetails(SessionFactoryScope scope) {
+		scope.inTransaction( session -> {
+			session.createMutationQuery( "insert into JoinedChild(id, name) values (1L, 'N')" ).executeUpdate();
+			final var count = session.createNativeQuery( "select count(*) from JOINED_DETAIL", Long.class )
+					.getSingleResult();
+			assertThat( count, is( 1L ) );
+		} );
 	}
 
 	@Entity(name = "EntityA")
@@ -261,5 +324,26 @@ public class ParentChildWithSameSecondaryTableTest {
 		public void setAttrC(String attrC) {
 			this.attrC = attrC;
 		}
+	}
+
+	@Entity(name = "JoinedParent")
+	@Inheritance(strategy = InheritanceType.JOINED)
+	@SecondaryTable(name = "JOINED_DETAIL")
+	public static class JoinedParent {
+		@Id
+		Long id;
+
+		String name;
+
+		@Column(table = "JOINED_DETAIL")
+		String parentDetail;
+	}
+
+	@Entity(name = "JoinedChild")
+	@SecondaryTable(name = "JOINED_DETAIL")
+	@SecondaryRow(table = "JOINED_DETAIL", optional = false)
+	public static class JoinedChild extends JoinedParent {
+		@Column(table = "JOINED_DETAIL")
+		String childDetail;
 	}
 }

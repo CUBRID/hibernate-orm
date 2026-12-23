@@ -126,9 +126,8 @@ public final class CteSupport {
 				&& !recursiveFeatures.contains( RecursiveFeature.CYCLE ) ) {
 			throw new IllegalArgumentException( "CYCLE_USING requires CYCLE support" );
 		}
-		if ( mutationFeatures.contains( MutationFeature.INSERT_CONFLICT )
-				&& !mutationFeatures.contains( MutationFeature.NON_QUERY ) ) {
-			throw new IllegalArgumentException( "INSERT_CONFLICT requires NON_QUERY CTE support" );
+		if ( !mutationFeatures.isEmpty() && !mutationFeatures.contains( MutationFeature.NON_QUERY ) ) {
+			throw new IllegalArgumentException( "Mutation CTE features require NON_QUERY support" );
 		}
 	}
 
@@ -156,7 +155,13 @@ public final class CteSupport {
 	/// Mutation-specific CTE capabilities.
 	public enum MutationFeature {
 		NON_QUERY,
-		INSERT_CONFLICT
+		INSERT_CONFLICT,
+		/// Each table may be modified by at most one CTE in a statement.
+		SINGLE_MUTATION_PER_TABLE,
+		/// A data-modifying CTE may feed a second data-modifying CTE.
+		RETURNING_INTO_CTE,
+		/// INSERT, UPDATE and DELETE may return rows to an enclosing INSERT SELECT.
+		RETURNING_INTO_INSERT
 	}
 
 	/// Builder for immutable [CteSupport] profiles.

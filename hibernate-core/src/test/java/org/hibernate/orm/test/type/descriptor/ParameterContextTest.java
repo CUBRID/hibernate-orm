@@ -7,7 +7,6 @@ import jakarta.persistence.Table;
 import org.hibernate.annotations.ColumnTransformer;
 import org.hibernate.annotations.JdbcType;
 import org.hibernate.dialect.Dialect;
-import org.hibernate.dialect.sql.ast.spi.ValuesListSupport;
 import org.hibernate.engine.jdbc.Size;
 import org.hibernate.sql.spi.SqlAppender;
 import org.hibernate.testing.orm.junit.DomainModel;
@@ -151,15 +150,30 @@ public class ParameterContextTest {
 	}
 
 	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21509")
 	void hqlInsertValues(SessionFactoryScope scope) {
 		scope.inTransaction( s -> s.createMutationQuery( "insert into ContextEntity (id, plain) values (1, :p)" )
 				.setParameter( "p", "plain" )
 				.executeUpdate() );
-		// Without support for a values list, the values are rendered as a select statement
-		final boolean valuesList = scope.getSessionFactory().getJdbcServices().getDialect()
-				.getValuesListSupport()
-				.supports( ValuesListSupport.Context.INSERT );
-		assertEquals( List.of( valuesList ? "plain=DIRECT_COLUMN_VALUE" : "plain=OTHER" ), BINDINGS );
+		assertInsertBinding( scope, 1 );
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21509")
+	void hqlInsertMultipleValues(SessionFactoryScope scope) {
+		scope.inTransaction( s -> s.createMutationQuery(
+						"insert into ContextEntity (id, plain) values (1, :p), (2, 'other')"
+				)
+				.setParameter( "p", "plain" )
+				.executeUpdate() );
+		assertInsertBinding( scope, 2 );
+	}
+
+	private static void assertInsertBinding(SessionFactoryScope scope, int rowCount) {
+		// Only native VALUES binds the parameter directly to the target column.
+		final var dialect = scope.getSessionFactory().getJdbcServices().getDialect();
+		final boolean nativeValues = dialect.getValuesListSupport().supportsInsert( rowCount );
+		assertEquals( List.of( nativeValues ? "plain=DIRECT_COLUMN_VALUE" : "plain=OTHER" ), BINDINGS );
 	}
 
 	@Test

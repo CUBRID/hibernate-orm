@@ -77,6 +77,7 @@ import org.hibernate.id.OptimizableGenerator;
 import org.hibernate.id.insert.InsertReturningDelegate;
 import org.hibernate.id.insert.UpdateVersionSelectDelegate;
 import org.hibernate.internal.util.ImmutableBitSet;
+import org.hibernate.persister.state.spi.MutationLog;
 import org.hibernate.spi.IndexedConsumer;
 import org.hibernate.internal.util.collections.LockModeEnumMap;
 import org.hibernate.jdbc.Expectation;
@@ -176,7 +177,9 @@ import org.hibernate.persister.entity.mutation.UpdateCoordinator;
 import org.hibernate.action.queue.internal.decompose.entity.UpdateDecomposer;
 import org.hibernate.persister.filter.internal.FilterHelper;
 import org.hibernate.sql.ast.spi.query.predicate.SqlFragmentPredicate;
+import org.hibernate.persister.state.spi.EntityMutationQuerySupport;
 import org.hibernate.persister.state.spi.StateManagement;
+import org.hibernate.persister.state.spi.StateManagementMutationQueryIntegration;
 import org.hibernate.property.access.spi.PropertyAccess;
 import org.hibernate.property.access.spi.PropertyValueAccessor;
 import org.hibernate.query.PathException;
@@ -185,6 +188,7 @@ import org.hibernate.query.spi.QueryOptions;
 import org.hibernate.query.sql.internal.SQLQueryParser;
 import org.hibernate.query.sqm.ComparisonOperator;
 import org.hibernate.query.sqm.mutation.internal.SqmMutationStrategyHelper;
+import org.hibernate.query.sqm.mutation.internal.temptable.StateManagedTableMutationStrategy;
 import org.hibernate.query.sqm.mutation.spi.SqmMultiTableInsertStrategy;
 import org.hibernate.query.sqm.mutation.spi.SqmMultiTableMutationStrategy;
 import org.hibernate.query.sqm.mutation.spi.SqmMultiTableMutationStrategyProvider;
@@ -413,6 +417,8 @@ public abstract class AbstractEntityPersister
 	private final FetchStyle[] subclassPropertyFetchStyleClosure;
 
 	private final StateManagement stateManagement;
+	private @Nullable EntityMutationQuerySupport mutationQuerySupport;
+	private boolean mutationQuerySupportResolved;
 	@SuppressWarnings("NullAway.Init") // Initialized by postInstantiate().
 	private RowLocator rowLocator;
 
@@ -1637,8 +1643,8 @@ public abstract class AbstractEntityPersister
 						creationState
 				)
 		);
-		if ( auxiliaryTableName != null && lhs instanceof NamedTableReference primaryTableReference ) {
-			castNonNull( auxiliaryMapping ).applyPredicate(
+		if ( auxiliaryMapping != null && lhs instanceof NamedTableReference primaryTableReference ) {
+			auxiliaryMapping.applyPredicate(
 					tableReferenceJoin,
 					primaryTableReference,
 					joinTableExpression,
@@ -3396,6 +3402,22 @@ public abstract class AbstractEntityPersister
 	@Nonnull
 	public abstract Map<DiscriminatorValue, String> getSubclassByDiscriminatorValue();
 
+	// A subclass may map additional attributes to a secondary table of its parent.
+	// Keep the original join positions for mapping, but visit each physical table
+	// only once in reverse dependency order for mutations.
+	record ConstraintOrderedTables(String[] names, String[][] keyColumns) {
+		static ConstraintOrderedTables from(String[] names, String[][] keyColumns) {
+			if ( names.length == 1 ) {
+				return new ConstraintOrderedTables( names, keyColumns );
+			}
+			final var tables = new LinkedHashMap<String, String[]>( names.length );
+			for ( int i = names.length - 1; i >= 0; i-- ) {
+				tables.putIfAbsent( names[i], keyColumns[i] );
+			}
+			return new ConstraintOrderedTables( toStringArray( tables.keySet() ), to2DStringArray( tables.values() ) );
+		}
+	}
+
 	@Nonnull
 	public abstract String[] getConstraintOrderedTableNameClosure();
 
@@ -3494,8 +3516,8 @@ public abstract class AbstractEntityPersister
 													creationState
 											)
 							);
-							if ( auxiliaryTableName != null ) {
-								castNonNull( auxiliaryMapping ).applyPredicate(
+							if ( auxiliaryMapping != null ) {
+								auxiliaryMapping.applyPredicate(
 										tableReferenceJoin,
 										rootTableReference,
 										tableExpression,
@@ -5028,7 +5050,7 @@ public abstract class AbstractEntityPersister
 				if ( naturalIdMapping.getCacheAccess() != null ) {
 					// The natural id may have changed while detached, so evict the database value.
 					final Object naturalIdSnapshot = persistenceContext.getNaturalIdSnapshot( id, this );
-					naturalIdResolutions.removeSharedResolution( id, naturalIdSnapshot, this, false );
+					naturalIdResolutions.removeSharedResolution( id, naturalIdSnapshot, this );
 				}
 				final Object naturalId = naturalIdMapping.extractNaturalIdFromEntity( entity );
 				naturalIdResolutions.manageLocalResolution( id, naturalId, this, CachedNaturalIdValueSource.UPDATE );
@@ -6010,7 +6032,9 @@ public abstract class AbstractEntityPersister
 			creationProcess.registerInitializationCallback(
 					"Entity(" + getEntityName() + ") `sqmMultiTableMutationStrategy` interpretation",
 					() -> {
-						if ( !hasMultipleTables() && !SqmMutationStrategyHelper.hasCollectionTableDeletes( this ) ) {
+						if ( !hasMultipleTables() && getSubclassTableSpan() == 1
+								&& !SqmMutationStrategyHelper.hasCollectionTableDeletes( this )
+								&& resolveMutationQuerySupport( creationProcess.getCreationContext() ) == null ) {
 							return true;
 						}
 						sqmMultiTableMutationStrategy =
@@ -6029,12 +6053,21 @@ public abstract class AbstractEntityPersister
 
 	private void prepareMultiTableInsertStrategy(@Nonnull MappingModelCreationProcess creationProcess) {
 		// No need for multi-table insert strategy for subselect entity since insert doesn't make sense
-		if ( !isSubselect() && ( hasMultipleTables() || generatorNeedsMultiTableInsert() ) ) {
+		final boolean needsIdGeneration = generatorNeedsMultiTableInsert();
+		final boolean needsStrategy = hasMultipleTables() || needsIdGeneration;
+		if ( !isSubselect() && ( needsStrategy
+				|| stateManagement.getMutationQueryIntegration() != StateManagementMutationQueryIntegration.STANDARD ) ) {
 			creationProcess.registerInitializationCallback(
 					"Entity(" + getEntityName() + ") `sqmMultiTableInsertStrategy` interpretation",
 					() -> {
-						sqmMultiTableInsertStrategy =
-								interpretSqmMultiTableInsertStrategy( this, creationProcess );
+						final var context = creationProcess.getCreationContext();
+						final var support = resolveMutationQuerySupport( context );
+						if ( !needsStrategy && !( support instanceof MutationLog ) ) {
+							return true;
+						}
+						sqmMultiTableInsertStrategy = support == null
+								? interpretSqmMultiTableInsertStrategy( this, creationProcess )
+								: StateManagedTableMutationStrategy.insertStrategy( this, context, needsIdGeneration );
 						if ( sqmMultiTableInsertStrategy == null ) {
 							return false;
 						}
@@ -6212,9 +6245,39 @@ public abstract class AbstractEntityPersister
 				return sqmMultiTableMutationStrategy;
 			}
 		}
-		return creationProcess.getCreationContext().getServiceRegistry()
-				.requireService( SqmMultiTableMutationStrategyProvider.class )
-				.createMutationStrategy( entityMappingDescriptor, creationProcess.getCreationContext() );
+		final var creationContext = creationProcess.getCreationContext();
+		final var support = entityMappingDescriptor.resolveMutationQuerySupport( creationContext );
+		return support == null
+				? creationContext.getServiceRegistry()
+						.requireService( SqmMultiTableMutationStrategyProvider.class )
+						.createMutationStrategy( entityMappingDescriptor, creationContext )
+				: new StateManagedTableMutationStrategy( support, entityMappingDescriptor, creationContext );
+	}
+
+	/// The support for mutation queries of the hierarchy, which the root entity
+	/// obtains from its state-management strategy.
+	@Nullable
+	private EntityMutationQuerySupport resolveMutationQuerySupport(@Nonnull RuntimeModelCreationContext creationContext) {
+		final var rootPersister = getRootEntityDescriptor().getEntityPersister();
+		if ( rootPersister != this ) {
+			return rootPersister instanceof AbstractEntityPersister root
+					? root.resolveMutationQuerySupport( creationContext )
+					: rootPersister.getMutationQuerySupport();
+		}
+		if ( !mutationQuerySupportResolved ) {
+			mutationQuerySupport =
+					stateManagement.getMutationQueryIntegration()
+							.createEntityMutationQuerySupport( this, creationContext );
+			mutationQuerySupportResolved = true;
+		}
+		return mutationQuerySupport;
+	}
+
+	@Nullable
+	@Override
+	public EntityMutationQuerySupport getMutationQuerySupport() {
+		final var rootPersister = getRootEntityDescriptor().getEntityPersister();
+		return rootPersister == this ? mutationQuerySupport : rootPersister.getMutationQuerySupport();
 	}
 
 	@Nonnull
@@ -6230,6 +6293,12 @@ public abstract class AbstractEntityPersister
 	@Override
 	public SqmMultiTableMutationStrategy getSqmMultiTableMutationStrategy() {
 		return hasMultipleTables() ? sqmMultiTableMutationStrategy : null;
+	}
+
+	@Nullable
+	@Override
+	public SqmMultiTableMutationStrategy getSqmUpdateOrDeleteStrategy() {
+		return getMutationQuerySupport() == null ? getSqmMultiTableMutationStrategy() : sqmMultiTableMutationStrategy;
 	}
 
 	@Nullable

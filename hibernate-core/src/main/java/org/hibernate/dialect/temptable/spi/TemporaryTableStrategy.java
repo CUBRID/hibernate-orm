@@ -62,6 +62,21 @@ public interface TemporaryTableStrategy {
 	/// The lifecycle action Hibernate performs before beginning use of the table.
 	BeforeUseAction getTemporaryTableBeforeUseAction();
 
+	/// Whether the database deletes the rows of the temporary table when the
+	/// transaction which inserted them commits.
+	///
+	/// @since 8.1
+	default boolean isTemporaryTableClearedOnCommit() {
+		return false;
+	}
+
+	/// Whether a statement may refer to the same temporary table more than once.
+	///
+	/// @since 8.1
+	default boolean supportsMultipleReferences() {
+		return true;
+	}
+
 	/// Whether this strategy supports a primary key on its temporary table.
 	default boolean supportsTemporaryTablePrimaryKey() {
 		return true;

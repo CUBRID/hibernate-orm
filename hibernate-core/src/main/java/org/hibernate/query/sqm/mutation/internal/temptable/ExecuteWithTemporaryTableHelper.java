@@ -5,18 +5,18 @@ import jakarta.annotation.Nullable;
 
 import org.hibernate.dialect.sql.ast.spi.SqlAstTranslationRequest;
 
-import org.hibernate.LockMode;
 import org.hibernate.dialect.temptable.internal.TemporaryTable;
-import org.hibernate.dialect.lock.spi.OuterJoinLockingType;
 import org.hibernate.dialect.temptable.internal.TemporaryTableHelper;
 import org.hibernate.dialect.temptable.internal.TemporaryTableHelper.TemporaryTableCreationWork;
 import org.hibernate.dialect.temptable.internal.TemporaryTableHelper.TemporaryTableDropWork;
 import org.hibernate.dialect.temptable.spi.TemporaryTableStrategy;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 import org.hibernate.jdbc.AbstractReturningWork;
+import org.hibernate.internal.util.MutableObject;
 import org.hibernate.jdbc.AbstractWork;
 import org.hibernate.metamodel.mapping.EntityMappingType;
 import org.hibernate.metamodel.mapping.ModelPart;
+import org.hibernate.persister.entity.EntityPersister;
 import org.hibernate.query.sqm.ComparisonOperator;
 import org.hibernate.query.sqm.internal.CacheableSqmInterpretation;
 import org.hibernate.query.sqm.mutation.internal.MultiTableSqmMutationConverter;
@@ -24,14 +24,16 @@ import org.hibernate.query.sqm.mutation.spi.AfterUseAction;
 import org.hibernate.query.sqm.mutation.spi.BeforeUseAction;
 import org.hibernate.spi.NavigablePath;
 import org.hibernate.sql.SimpleSelect;
-import org.hibernate.sql.ast.spi.query.from.SqlAstJoinType;
 import org.hibernate.sql.ast.spi.query.expression.ColumnReference;
+import org.hibernate.sql.ast.spi.query.expression.Expression;
 import org.hibernate.sql.ast.spi.query.expression.JdbcParameter;
 import org.hibernate.sql.ast.spi.query.from.NamedTableReference;
 import org.hibernate.sql.ast.spi.query.from.StandardTableGroup;
+import org.hibernate.sql.ast.spi.query.from.TableGroup;
 import org.hibernate.sql.ast.spi.query.from.TableReference;
 import org.hibernate.sql.ast.spi.query.insert.InsertSelectStatement;
 import org.hibernate.sql.ast.spi.query.predicate.ComparisonPredicate;
+import org.hibernate.sql.ast.spi.query.predicate.NullnessPredicate;
 import org.hibernate.sql.ast.spi.query.predicate.Predicate;
 import org.hibernate.sql.ast.spi.query.select.QuerySpec;
 import org.hibernate.sql.exec.spi.ExecutionContext;
@@ -47,12 +49,46 @@ import java.util.UUID;
 import java.util.function.Function;
 
 import static org.hibernate.query.sqm.mutation.internal.MatchingIdSelectionHelper.createMatchingIdSelection;
+import static org.hibernate.query.sqm.mutation.internal.MatchingIdSelectionHelper.lockMatchingRows;
+import static org.hibernate.sql.ast.spi.query.SqlAstTreeHelper.combinePredicates;
 
 /**
  * @author Steve Ebersole
  */
 public final class ExecuteWithTemporaryTableHelper {
 	private ExecuteWithTemporaryTableHelper() {
+	}
+
+	/// Combines the given restriction of a statement which updates or deletes rows
+	/// of a table of the given entity with the null restrictions which the
+	/// state-management strategy of the entity contributes for the table.
+	public static @Nullable Predicate rowRestriction(
+			@Nonnull EntityPersister entityDescriptor,
+			@Nonnull NamedTableReference table,
+			@Nullable Predicate restriction) {
+		final var predicate = new MutableObject<>( restriction );
+		entityDescriptor.getRowLocator().forEachNullRestriction( table.getTableExpression(),
+				column -> predicate.set( combinePredicates( predicate.get(),
+						new NullnessPredicate( new ColumnReference( table, column ) ) ) ) );
+		return predicate.get();
+	}
+
+	/// Combines the given restriction of a statement which selects the rows of the
+	/// given entity to be updated or deleted with the null restrictions which the
+	/// state-management strategy of the entity contributes for the tables of the
+	/// given table group.
+	public static @Nullable Predicate rowRestriction(
+			@Nonnull EntityPersister entityDescriptor,
+			@Nonnull TableGroup tableGroup,
+			@Nullable Predicate restriction) {
+		var predicate = restriction;
+		if ( tableGroup.getPrimaryTableReference() instanceof NamedTableReference table ) {
+			predicate = rowRestriction( entityDescriptor, table, predicate );
+		}
+		for ( var join : tableGroup.getTableReferenceJoins() ) {
+			predicate = rowRestriction( entityDescriptor, join.getJoinedTableReference(), predicate );
+		}
+		return predicate;
 	}
 
 	public static @Nullable JdbcParameter createSessionUidParameter(
@@ -78,8 +114,50 @@ public final class ExecuteWithTemporaryTableHelper {
 			JdbcParameter sessionUidParameter,
 			JdbcParameterBindings jdbcParameterBindings,
 			ExecutionContext executionContext) {
+		final var insert = createIdTableInsert(
+				sqmConverter,
+				suppliedPredicate,
+				idTable,
+				sessionUidParameter,
+				null
+		);
+		return createMatchingIdsIntoIdTableInsert( sqmConverter, insert, jdbcParameterBindings, executionContext );
+	}
+
+	static CacheableSqmInterpretation<InsertSelectStatement, JdbcOperationQueryMutation> createMatchingIdsIntoIdTableInsert(
+			MultiTableSqmMutationConverter sqmConverter,
+			InsertSelectStatement insert,
+			JdbcParameterBindings jdbcParameterBindings,
+			ExecutionContext executionContext
+	) {
+		insert.setSourceSelectStatement( lockMatchingRows(
+				insert.getSourceSelectStatement().getFirstQuerySpec(),
+				sqmConverter.getStatement(),
+				executionContext.getSession().getFactory()
+		) );
+		return createTemporaryTableInsert( insert, jdbcParameterBindings, executionContext );
+	}
+
+	static InsertSelectStatement createIdTableInsert(
+			MultiTableSqmMutationConverter sqmConverter,
+			Predicate suppliedPredicate,
+			TemporaryTable idTable,
+			JdbcParameter sessionUidParameter,
+			@Nullable MutationLogPlan logPlan
+	) {
 		final var mutatingTableGroup = sqmConverter.getMutatingTableGroup();
 		final var mutatingEntityDescriptor = (EntityMappingType) mutatingTableGroup.getModelPart();
+
+		final var matchingIdSelection = createMatchingIdSelection(
+				mutatingEntityDescriptor,
+				mutatingTableGroup,
+				true,
+				suppliedPredicate
+		);
+		if ( logPlan != null && logPlan.writesDirectly() ) {
+			// The log doubles as the id table. Let it supply its own extra columns.
+			return logPlan.log().append( matchingIdSelection, logPlan.change() );
+		}
 
 		final var idTableReference = new NamedTableReference(
 				idTable.getTableExpression(),
@@ -88,8 +166,7 @@ public final class ExecuteWithTemporaryTableHelper {
 		final var idTableInsert = new InsertSelectStatement( idTableReference,
 				mutatingEntityDescriptor.getEntityPersister() );
 
-		for ( int i = 0; i < idTable.getColumns().size(); i++ ) {
-			final var temporaryTableColumn = idTable.getColumns().get( i );
+		for ( var temporaryTableColumn : idTable.getPrimaryKeyColumns() ) {
 			idTableInsert.addTargetColumnReferences(
 					new ColumnReference(
 							idTableReference,
@@ -101,12 +178,6 @@ public final class ExecuteWithTemporaryTableHelper {
 			);
 		}
 
-		final var matchingIdSelection = createMatchingIdSelection(
-				mutatingEntityDescriptor,
-				mutatingTableGroup,
-				true,
-				suppliedPredicate
-		);
 		idTableInsert.setSourceSelectStatement( matchingIdSelection );
 
 		if ( idTable.getSessionUidColumn() != null ) {
@@ -116,7 +187,25 @@ public final class ExecuteWithTemporaryTableHelper {
 			);
 		}
 
-		return createTemporaryTableInsert( idTableInsert, jdbcParameterBindings, executionContext );
+		return idTableInsert;
+	}
+
+	public static void addInsertSelection(InsertSelectStatement insert, ColumnReference target, Expression value) {
+		insert.addTargetColumnReference( target );
+		insert.getSourceSelectStatement().getFirstQuerySpec().getSelectClause()
+				.addSqlSelection( new SqlSelectionImpl( value ) );
+	}
+
+	/// The staging insert already applied the write transformation. Copy the
+	/// stored value directly and return the physical target for in-place updates.
+	public static ColumnReference copyStagedColumn(
+			InsertSelectStatement insert,
+			ColumnReference target,
+			ColumnReference staged
+	) {
+		final var physical = target.withoutValueTransformer();
+		addInsertSelection( insert, physical, staged.withoutValueTransformer() );
+		return physical;
 	}
 
 	public static CacheableSqmInterpretation<InsertSelectStatement, JdbcOperationQueryMutation> createTemporaryTableInsert(
@@ -125,26 +214,6 @@ public final class ExecuteWithTemporaryTableHelper {
 			ExecutionContext executionContext) {
 		final var factory = executionContext.getSession().getFactory();
 		final var jdbcEnvironment = factory.getJdbcServices().getJdbcEnvironment();
-		final var lockOptions = executionContext.getQueryOptions().getLockOptions();
-		final var lockMode = lockOptions.getLockMode();
-		// Acquire a WRITE lock for the rows that are about to be modified
-		lockOptions.setLockMode( LockMode.WRITE );
-		// Visit the table joins and reset the lock mode if we encounter OUTER joins that are not supported
-		final var sourceSelectStatement = temporaryTableInsert.getSourceSelectStatement();
-		final var outerJoinLocking = jdbcEnvironment.getDialect().getLockingSupport().getMetadata().getOuterJoinLockingType();
-		if ( sourceSelectStatement != null
-				&& (outerJoinLocking == OuterJoinLockingType.UNSUPPORTED
-						|| outerJoinLocking == OuterJoinLockingType.NON_NULL_TARGETS) ) {
-			sourceSelectStatement.visitQuerySpecs( querySpec -> {
-				querySpec.getFromClause().visitTableJoins( tableJoin -> {
-					if ( tableJoin.isInitialized()
-						&& tableJoin.getJoinType() != SqlAstJoinType.INNER ) {
-						lockOptions.setLockMode( lockMode );
-					}
-				} );
-			} );
-		}
-		lockOptions.setLockMode( lockMode );
 		return new CacheableSqmInterpretation<>(
 				temporaryTableInsert,
 				jdbcEnvironment.getSqlAstTranslatorFactory()
@@ -258,7 +327,7 @@ public final class ExecuteWithTemporaryTableHelper {
 		}
 	}
 
-	private static void applyIdTableRestrictions(
+	static void applyIdTableRestrictions(
 			QuerySpec querySpec,
 			TableReference idTableReference,
 			TemporaryTable idTable,
@@ -285,22 +354,11 @@ public final class ExecuteWithTemporaryTableHelper {
 			TemporaryTable temporaryTable,
 			TemporaryTableStrategy temporaryTableStrategy,
 			ExecutionContext executionContext) {
-		return performBeforeTemporaryTableUseActions(
-				temporaryTable,
-				temporaryTableStrategy.getTemporaryTableBeforeUseAction(),
-				executionContext
-		);
-	}
-
-	private static boolean performBeforeTemporaryTableUseActions(
-			TemporaryTable temporaryTable,
-			BeforeUseAction beforeUseAction,
-			ExecutionContext executionContext) {
-		final var factory = executionContext.getSession().getFactory();
-		final var dialect = factory.getJdbcServices().getDialect();
-		return beforeUseAction == BeforeUseAction.CREATE
-			&& doWork( executionContext,
-				new TemporaryTableCreationWork( temporaryTable, factory ) );
+		return temporaryTableStrategy.getTemporaryTableBeforeUseAction() == BeforeUseAction.CREATE
+				&& doWork( executionContext, new TemporaryTableCreationWork(
+						temporaryTable,
+						executionContext.getSession().getFactory()
+				) );
 	}
 
 //	public static int[] loadInsertedRowNumbers(
