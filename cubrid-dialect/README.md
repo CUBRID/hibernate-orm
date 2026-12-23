@@ -28,9 +28,54 @@ CUBRID가 Hibernate main(8.1)에 넣은 수정이 하나도 없습니다. 이 ja
 
 커밋 목록은 `git log --oneline 6.6.12..6.6.12-cubrid`로 볼 수 있습니다.
 
+## 빌드
+
+jar는 Hibernate 소스가 아니라 Maven Central의 hibernate-core 6.6.12에 맞춰 컴파일하는 독립 빌드입니다
+(`cubrid-dialect/settings.gradle`). 그래서 6.6.12에 없는 API를 쓰면 컴파일할 때 바로 드러납니다. 저장소
+루트에서 루트의 Gradle wrapper(Gradle 8.8)로 빌드합니다. JDK는 CI와 같은 17을 쓰므로, 기본 JDK가 다르면
+`JAVA_HOME`이 JDK 17을 가리키게 하고 실행합니다. 처음 빌드할 때 Maven Central에서 hibernate-core 6.6.12와
+JUnit을 받습니다.
+
+```
+./gradlew -p cubrid-dialect build                 # jar와, DB 없이 도는 감지 테스트(DialectDetectionTest)
+./gradlew -p cubrid-dialect publishToMavenLocal   # 로컬 Maven 저장소에 설치
+```
+
+- jar는 `cubrid-dialect/build/libs/cubrid-hibernate-dialect-66-0.1.0-SNAPSHOT.jar`에 생깁니다. 방언 클래스와,
+  Hibernate가 이 방언을 찾게 하는 `META-INF/services`의 등록 두 개(`DialectResolver`, `DialectSelector`)가
+  들어 있습니다. 다른 라이브러리는 담지 않고 pom에도 의존성이 없으므로, hibernate-core는 애플리케이션에 있는
+  것을 씁니다.
+- `publishToMavenLocal`은 jar와 pom을 `~/.m2/repository/org/cubrid/cubrid-hibernate-dialect-66/0.1.0-SNAPSHOT/`에
+  넣습니다. 같은 PC의 Maven 프로젝트와 샘플 앱은 여기서 jar를 가져갑니다.
+- `-PhibernateVersion=6.6.59.Final`을 붙이면 감지 테스트를 다른 6.6 버전으로 돌립니다.
+
+### 이 jar로 Hibernate 테스트와 샘플 앱 돌리기
+
+Hibernate 테스트를 이 jar로 돌리려면 jar를 먼저 만들고 CUBRID 프로필로 실행합니다. 테스트는
+`cubrid-dialect/build/libs`의 jar를 씁니다.
+
+```
+./docker_db.sh cubrid                             # localhost:33000에 CUBRID를 띄웁니다
+./gradlew -p cubrid-dialect jar
+./gradlew -Pdb=cubrid -Pmain.jdk.version=17 -Ptest.jdk.version=17 :hibernate-core:test --tests 'org.hibernate.orm.test.lob.*'
+cubrid-dialect/samples/run.sh                     # 샘플 앱. publishToMavenLocal이 먼저 필요합니다
+```
+
 ## 쓰는 법
 
-애플리케이션에 CUBRID JDBC 드라이버와 함께 이 jar 하나를 넣습니다.
+jar 하나로 Hibernate 6.6.12 이후의 6.6, CUBRID 10.2 이상, Java 17 이상을 지원합니다. Hibernate 7로 올릴 때는
+이 jar를 뺍니다.
+
+### 애플리케이션에 넣기
+
+아직 어느 저장소에도 올리지 않았으므로, 빌드한 jar를 Maven 저장소에 넣고 CUBRID JDBC 드라이버와 함께
+의존성으로 씁니다. jar를 빌드한 PC에서는 `publishToMavenLocal`이 로컬 Maven 저장소에 넣어 줍니다. jar 파일만
+받았다면 아래처럼 로컬 Maven 저장소에 설치하고, 사내 Maven 저장소에 올릴 때도 같은 좌표를 씁니다.
+
+```
+mvn install:install-file -Dfile=cubrid-hibernate-dialect-66-0.1.0-SNAPSHOT.jar \
+  -DgroupId=org.cubrid -DartifactId=cubrid-hibernate-dialect-66 -Dversion=0.1.0-SNAPSHOT -Dpackaging=jar
+```
 
 ```xml
 <dependency>
@@ -41,18 +86,84 @@ CUBRID가 Hibernate main(8.1)에 넣은 수정이 하나도 없습니다. 이 ja
 </dependency>
 ```
 
+Gradle에서는 `repositories`에 `mavenLocal()`을 더하고
+`runtimeOnly 'org.cubrid:cubrid-hibernate-dialect-66:0.1.0-SNAPSHOT'`을 씁니다.
+
+`hibernate-community-dialects`는 필요 없습니다. 두 jar가 함께 있으면 어느 방언이 쓰일지가 클래스 경로 순서에
+달려 있으므로, 그때는 `org.cubrid.hibernate.dialect.CUBRIDDialect`를 직접 지정합니다.
+
+### 설정
+
 Hibernate가 CUBRID에 연결할 때 이 방언을 스스로 고르므로 `hibernate.dialect`는 설정하지 않아도 됩니다.
 설정에 `CUBRID`나 Hibernate 5 시절 이름 `org.hibernate.dialect.CUBRIDDialect`(eGovFrame 4의 설정)가 남아
 있어도 이 방언이 쓰입니다.
 
-- jar 하나로 Hibernate 6.6.12 이후의 6.6, CUBRID 10.2 이상, Java 17 이상을 지원합니다. Hibernate 7로 올릴
-  때는 이 jar를 뺍니다.
-- `hibernate-community-dialects`는 필요 없습니다. 두 jar가 함께 있으면 어느 방언이 쓰일지가 클래스 경로
-  순서에 달려 있으므로, 그때는 `org.cubrid.hibernate.dialect.CUBRIDDialect`를 직접 지정합니다.
+- Spring Boot: URL만으로는 CUBRID 드라이버를 알아내지 못하므로
+  `spring.datasource.driver-class-name=cubrid.jdbc.driver.CUBRIDDriver`를 꼭 적습니다. 예:
+  `samples/spring-boot/src/main/resources/application.properties`
+- eGovFrame 5: `HibernateJpaVendorAdapter`의 `databasePlatform`에 방언을 적는 구성이면, 그 값을 비워 두거나
+  eGovFrame 4에서 쓰던 `org.hibernate.dialect.CUBRIDDialect`를 그대로 둡니다. 예:
+  `samples/egovframe5/src/main/java/org/cubrid/sample/JpaConfiguration.java`
+
+어느 방언이 쓰였는지 보려면 로거 `org.hibernate.orm.dialect`를 DEBUG로 둡니다(Spring Boot에서는
+`logging.level.org.hibernate.orm.dialect=debug`). 로그의 `Using dialect:` 뒤에
+`org.cubrid.hibernate.dialect.CUBRIDDialect`가 나오면 이 jar의 방언입니다.
+
+### JDBC 드라이버
+
+- CUBRID 10.2부터 11.4까지: Maven Central의 `org.cubrid:cubrid-jdbc` 배포판(지금 최신은 11.3.2.0053)을
+  씁니다. 이 배포판에는 아래 "알려진 제약"의 드라이버 결함이 있습니다.
+- CUBRID develop(Nightly): 2026-12-16에 develop에 들어간 internal LOB(CUBRID/cubrid#8884) 뒤로 개발 빌드는
+  PROTOCOL_V13보다 오래된 드라이버의 접속을 거부하므로, 엔진에 들어 있는 드라이버
+  (`$CUBRID/jdbc/cubrid_jdbc.jar`)를 씁니다.
+
+## 알려진 제약
+
+이 jar를 써도 남는 문제입니다. 2026-12-23(한국 시각)의 매일 실행에서 Hibernate 테스트는 10.2, 11.2, 11.3,
+11.4에서 50개씩, Nightly에서 13개가 실패했고, 원인은 아래 셋 중 하나입니다. 고칠 곳이 jar 밖에 있어서
+테스트를 건너뛰지 않고 실패로 남겨 둡니다.
+
+| 원인 | 10.2부터 11.4까지 | Nightly | 없어지는 때 |
+|---|---|---|---|
+| JDBC 드라이버 | 42 | 0 | 고친 드라이버가 배포되어 이 브랜치의 드라이버 버전을 올릴 때(아래 "바꿀 때") |
+| CAS | 0 | 5 | CBRD-27984가 고쳐질 때. 10.2부터 11.4까지는 그 버전들에도 수정이 들어가야 합니다 |
+| Hibernate 6.6 본체 | 8 | 8 | 정하지 않음 |
+
+### JDBC 드라이버의 결함
+
+배포판 11.3.2.0053의 결함입니다. 모두 cubrid-jdbc의 develop에서 고쳐져 develop 드라이버를 쓰는 Nightly에서는
+통과하지만, 고친 드라이버는 아직 배포되지 않았습니다.
+
+| 겪는 일 | 조건 | 이슈 | 실패하는 테스트 |
+|---|---|---|---|
+| `hibernate.jdbc.time_zone`을 설정해도 DB에는 JVM 기본 시간대의 시각이 들어갑니다. 그래서 `hibernate.jdbc.time_zone=UTC`로도 일광 절약 시간이 끝나 겹치는 한 시간의 시각이 1시간 어긋나고, 1900년 이전의 일부 `Instant`는 50분에서 1시간 어긋납니다 | 드라이버가 `setTimestamp`, `getTimestamp` 같은 메서드의 Calendar 인자를 무시하고 JVM 기본 시간대로 바꿉니다. Hibernate는 `Instant`를 늘 UTC Calendar로 넘기므로, 1900년 이전 `Instant`는 시간대를 설정하지 않아도 어긋납니다(테스트에서는 JVM 기본 시간대가 Europe/Paris, Europe/Amsterdam일 때 1899-12-31T23:59:59.999999999Z) | APIS-1120 | `InstantTest` 12개, `OffsetDateTimeTest` 2개, `ZonedDateTimeTest` 2개, `JdbcTimeCustomTimeZoneTest`, `JdbcTimestampCustomTimeZoneTest`, `JdbcTimestampCustomSessionLevelTimeZoneTest` |
+| java.time 값을 쓰거나 읽을 때 `IllegalArgumentException`이나 `UnsupportedOperationException`이 납니다 | `hibernate.type.java_time_use_direct_jdbc=true`(기본값 false)이거나, `@JdbcTypeCode(SqlTypes.LOCAL_DATE_TIME)`처럼 java.time 값을 드라이버에 그대로 넘기는 JDBC 타입을 지정했을 때 | APIS-1107 | `JavaTimeJdbcTypeTests` 4개, `GlobalJavaTimeJdbcTypeTests` 4개, `JavaTimeFractionalSecondsTests` 2개 |
+| 길이 0인 바이트 값을 저장하면 `Type conversion error`가 납니다 | 빈 `byte[]`, 빈 `Blob`, 바이트로 바꿔 저장하는 빈 배열 | APIS-1121 | `ImageTest` 2개, `MaterializedBlobTest` 2개, `UUIDTypeConverterTest` 2개, `BlobLocatorTest`, `EnumArrayTest` |
+| BLOB 열의 값과, XML로 매핑해 CLOB 열에 저장한 값이 예외 없이 null로 읽힙니다 | 같은 행에서 앞서 읽은 열이 NULL일 때. 드라이버가 LOB 열을 `getBytes`, `getString`으로 읽고 나서 `wasNull()`을 갱신하지 않습니다 | APIS-1122 | `XmlMappingTests$Jackson` 2개, `VersionedLobTest`, `BasicHibernateAnnotationsTest#testSerialized` |
+| `Connection.setNetworkTimeout()`이 구현되어 있지 않습니다 | 테스트 도구가 잠금을 기다리는 쿼리를 이것으로 끊습니다 | APIS-1123 | `LockTest#testContendedPessimisticLock` |
+
+### CAS의 결함
+
+길이 0인 `bit varying` 바인드 값을 CAS가 NULL로 저장합니다(CBRD-27984). Hibernate는 배열 타입이 없는 DB에서
+배열을 바이트로 바꿔 `bit varying` 열에 저장하므로, 빈 배열이 null로 읽힙니다. Nightly에서는 `EnumArrayTest`
+5개가 이것으로 실패합니다. 10.2부터 11.4까지는 드라이버가 길이 0인 바이트 값을 먼저 거부해서(APIS-1121) 가려져
+있을 뿐이라, 드라이버를 올리면 그 버전들에서도 실패합니다.
+
+### Hibernate 6.6 본체의 결함
+
+모든 버전에서 같은 8개가 실패합니다. main에서는 고쳐졌거나 고치는 PR이 있지만 6.6에는 들어가지 않았습니다.
+2026-12-23에 jar에서 우회하지 않고 우선순위를 미뤄 두기로 했습니다.
+
+| 겪는 일 | 조건 | main | 실패하는 테스트 |
+|---|---|---|---|
+| CTE를 쓴 쿼리가 SQL 문법 오류를 냅니다 | CTE 이름이나 열 이름이 CUBRID 예약어일 때(예: `data`, `depth`). 6.6은 이 이름들을 따옴표로 감싸지 않습니다. 재귀 CTE에 `search breadth first`를 쓰면 Hibernate가 `depth` 열을 만들어 넣으므로 늘 실패합니다 | CTE 이름은 HHH-20650에서 고쳐졌고, 열 이름과 `depth` 열은 HHH-21088(PR #13874)에서 고치는 중입니다 | `HQLTest` 2개, `CteTests#testRecursiveSearchClause` |
+| FROM 절에 서브쿼리를 쓴 쿼리가 SQL 문법 오류를 냅니다 | 서브쿼리의 열 별칭이 CUBRID 예약어일 때(예: `data`). 6.6은 이 별칭을 따옴표 없이 파생 테이블의 열 이름으로 씁니다 | 통과 | `InSubqueryPredicateAnonymousTupleTest` 2개 |
+| 스키마 검증이 있는 테이블을 없다고 봅니다 | `hibernate.hbm2ddl.jdbc_metadata_extraction_strategy=individually`(기본값 `grouped`)이고 테이블 이름을 따옴표로 감쌌을 때(테스트는 `hibernate.temp.use_jdbc_metadata_defaults=false`도 씁니다) | HHH-21091에서 고쳐짐 | `SchemaUpdateWithUseJdbcMetadataDefaultsSettingToFalseAndQuotedNameTest` |
+| Envers로 감사하는 엔티티를 저장하지 못합니다 | 스트림으로 만든 `Blob`(`BlobProxy.generateProxy(InputStream, long)`)을 저장할 때. `byte[]`로 만든 `Blob`은 됩니다 | HHH-18806에서 고쳐짐 | envers의 `BasicBlobTest#testGenerateProxyStream` 2개 |
 
 ## 담긴 것과 뺀 것
 
-Hibernate main의 `b4823696cea`(2026-12-15)를 기준으로 옮겼습니다. 6.6의 CUBRID 클래스는 쓰지 않았습니다.
+Hibernate main의 `f49c9820225`(2026-12-21)를 기준으로 옮겼습니다. 6.6의 CUBRID 클래스는 쓰지 않았습니다.
 
 | 클래스 | 출처 |
 |---|---|
@@ -66,8 +177,12 @@ Hibernate main의 `b4823696cea`(2026-12-15)를 기준으로 옮겼습니다. 6.6
 
 - HQL의 JSON 함수(main의 `function/json`)와 `generate_series`: Hibernate 7.0에 생긴 기능이라 6.6에는
   없습니다.
-- 예약어인 CTE 이름과 열 이름에 따옴표를 붙이는 수정: Hibernate 본체를 고친 것이라 jar로 옮길 수 없습니다.
+- 예약어인 CTE 이름과 열 이름에 따옴표를 붙이는 수정: Hibernate 본체를 고친 것이라 그대로는 옮길 수
+  없습니다(위의 "Hibernate 6.6 본체의 결함").
 - `CUBRIDTransactionConcurrencyResolver`(HHH-20881): 6.6에는 상위 클래스가 없습니다.
+- `CUBRIDAggregateSupport`가 열의 쓰기 식 대신 `?`를 넘기게 한 변경(HHH-21491, 2026-12-17): main은 같은
+  변경에서 쓰기 식을 SQL AST로 옮기고 `SelectableMapping.getWriteExpression()`을 없앴습니다. 6.6에는 그 변경이
+  없으므로 지금처럼 쓰기 식을 넘겨야 합니다.
 
 main과 다른 점(main에는 없고 jar에만 있는 코드):
 
@@ -86,37 +201,13 @@ main과 다른 점(main에는 없고 jar에만 있는 코드):
   변환을 쓰는 trunc()는 잘라 낸 문자열을 `to_datetime` 대신 `str_to_date`로 되읽습니다. 요일 번호 `e`는
   `%w`(일요일이 0)가 되어 Java의 값보다 1 작습니다. main은 format() 테스트 3개를 CUBRID에서 건너뜁니다.
 
-## 빌드
-
-jar는 Hibernate 소스가 아니라 Maven Central의 hibernate-core 6.6.12에 맞춰 컴파일하는 독립 빌드입니다
-(`cubrid-dialect/settings.gradle`). 그래서 6.6.12에 없는 API를 쓰면 컴파일할 때 바로 드러납니다. 저장소
-루트에서 루트의 Gradle wrapper로 빌드합니다.
-
-```
-./gradlew -p cubrid-dialect build                 # jar와, DB 없이 도는 감지 테스트(DialectDetectionTest)
-./gradlew -p cubrid-dialect publishToMavenLocal   # 샘플 앱이 쓰도록 로컬 Maven 저장소에 설치
-```
-
-jar는 `cubrid-dialect/build/libs/cubrid-hibernate-dialect-66-0.1.0-SNAPSHOT.jar`에 생깁니다.
-`-PhibernateVersion=6.6.59.Final`을 붙이면 감지 테스트를 다른 6.6 버전으로 돌립니다.
-
-Hibernate 테스트를 이 jar로 돌리려면 jar를 먼저 만들고 CUBRID 프로필로 실행합니다. 테스트는
-`cubrid-dialect/build/libs`의 jar를 씁니다.
-
-```
-./docker_db.sh cubrid                             # localhost:33000에 CUBRID를 띄웁니다
-./gradlew -p cubrid-dialect jar
-./gradlew -Pdb=cubrid -Pmain.jdk.version=17 -Ptest.jdk.version=17 :hibernate-core:test --tests 'org.hibernate.orm.test.lob.*'
-cubrid-dialect/samples/run.sh                     # 샘플 앱. publishToMavenLocal이 먼저 필요합니다
-```
-
 ## main의 수정을 옮기는 법
 
 1. 기준 이후 main에서 바뀐 CUBRID 방언 커밋을 찾습니다. `upstream`은 hibernate/hibernate-orm을 가리키는
    원격입니다. 경로의 `*`는 하위 패키지까지 맞습니다.
 
    ```
-   git log --oneline b4823696cea..upstream/main -- 'hibernate-community-dialects/src/main/java/org/hibernate/community/dialect/*CUBRID*'
+   git log --oneline f49c9820225..upstream/main -- 'hibernate-community-dialects/src/main/java/org/hibernate/community/dialect/*CUBRID*'
    ```
 
 2. 바뀐 내용을 `src/main/java/org/cubrid/hibernate/dialect/`의 같은 클래스에 옮깁니다. 위의 "main과 다른
@@ -130,7 +221,7 @@ cubrid-dialect/samples/run.sh                     # 샘플 앱. publishToMavenLo
 CUBRID가 할 수 없는 기능을 쓰는 테스트와, 다른 DB의 동작이나 SQL 문장을 기대하는 테스트는 건너뜁니다. 이유는
 그 테스트가 6.6.12에서 낸 실패 메시지로 확인했습니다. main이 같은 테스트를 고쳤으면 건너뛰지 않고 그 수정을
 옮겼습니다. JDBC 드라이버의 결함, Hibernate 6.6 본체의 결함, `EnumArrayTest`(CAS의 결함)는 고칠 곳이 따로
-있으므로 건너뛰지 않고 실패로 남깁니다.
+있으므로 건너뛰지 않고 실패로 남깁니다(위의 "알려진 제약").
 
 ### 방언을 알아보는 법
 
@@ -226,9 +317,8 @@ main 자신의 CUBRID CI도 같은 시각에 돌기 때문에, 둘은 보통 같
 | 10.2, 11.2, 11.3, 11.4 | Docker Hub의 `cubrid/cubrid:<버전>` | Maven Central의 배포판 11.3.2.0053 |
 | Nightly | `ghcr.io/srltas/cubrid-nightly:latest`(develop 개발 빌드) | 이미지 안의 드라이버 |
 
-- Nightly는 엔진과 함께 바뀌는 드라이버를 시험하려고 이미지 안의 드라이버를 씁니다. 게다가 2026-12-16에
-  develop에 들어간 internal LOB(CUBRID/cubrid#8884) 뒤로 개발 빌드는 PROTOCOL_V13보다 오래된 드라이버의 접속을
-  거부하므로, 배포판 11.3.2.0053으로는 접속할 수 없습니다.
+- Nightly는 엔진과 함께 바뀌는 드라이버를 시험하려고 이미지 안의 드라이버를 씁니다. 배포판 11.3.2.0053으로는
+  개발 빌드에 접속할 수도 없습니다(위의 "JDBC 드라이버").
 - JDK는 Temurin 17입니다.
 - Hibernate 테스트는 기본값 `check -x checkstyleMain`으로 모든 모듈의 테스트를 CUBRID 프로필(`-Pdb=cubrid`)로
   돌립니다. 방언은 이 jar의 `org.cubrid.hibernate.dialect.CUBRIDDialect`입니다(`gradle/databases.gradle`).
@@ -251,7 +341,7 @@ main 자신의 CUBRID CI도 같은 시각에 돌기 때문에, 둘은 보통 같
   테스트와 테스트 수의 변화), Still failing(계속 실패하는 테스트와 실패가 시작된 날) 순서입니다.
 - 실패 0이 목표가 아닙니다. CUBRID가 지원하지 않는 기능을 쓰는 테스트는 건너뛰지만("테스트에서 바꾼 것"),
   JDBC 드라이버의 결함과 Hibernate 6.6 본체의 결함으로 실패하는 테스트는 고칠 곳이 따로 있어서 실패로 남겨
-  둡니다. 볼 것은 직전 매일 실행과 달라진 부분입니다.
+  둡니다. 볼 것은 직전 매일 실행과 달라진 부분입니다. 지금 남은 실패와 그 원인은 위의 "알려진 제약"에 있습니다.
 - 매일 실행만 다음 비교의 기준이 됩니다. push나 수동 실행은 매일 비교에 끼어들지 않습니다.
 - Artifacts: `test-results-<버전>`(JUnit XML), `cubrid-results-<버전>`(버전별 요약, 30일 보관), 매일
   실행의 `cubrid-report-state`(다음 비교의 기준, 90일), 그 밖의 실행의 `cubrid-report`(90일).
@@ -274,7 +364,8 @@ gh workflow run cubrid-ci.yml -R CUBRID/hibernate-orm --ref 6.6.12-cubrid \
 - CUBRID 버전을 더하거나 뺄 때: `cubrid-ci.yml`의 test와 samples 두 matrix, 그리고 report 작업의 `EXPECT`를
   함께 고칩니다. `EXPECT`에 있는 버전의 결과가 없으면 그 실행은 incomplete로 표시되고 이슈가 열린 채 남습니다.
 - 배포판 드라이버 버전: 루트 `settings.gradle`의 `version "cubrid", ...`와 두 샘플 pom의
-  `cubrid-jdbc.version`을 함께 바꿉니다.
+  `cubrid-jdbc.version`을 함께 바꿉니다. "알려진 제약"의 드라이버 결함을 고친 배포판이 나오면 이렇게 올리고,
+  다음 매일 실행의 결과로 "알려진 제약"을 고칩니다.
 - 매일 실행의 시각과 대상 브랜치: main의 `.github/workflows/cubrid-ci-6.6.yml`(cron과 `BRANCH`)입니다.
 - 테스트를 더 건너뛰거나 되살릴 때: 그 테스트가 낸 실패 메시지로 이유를 확인하고, main이 같은 테스트를 어떻게
   처리했는지 본 뒤 "테스트에서 바꾼 것"의 표를 함께 고칩니다. 드라이버나 Hibernate 본체의 결함은 건너뛰지 않습니다.
