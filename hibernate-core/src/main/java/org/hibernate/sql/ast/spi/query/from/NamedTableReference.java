@@ -24,7 +24,7 @@ import static org.hibernate.internal.util.StringHelper.isEmpty;
  * @author Steve Ebersole
  */
 public class NamedTableReference extends AbstractTableReference {
-	/** The table alias inside the subquery that restricts the rows to selected subclasses. */
+	/** The table alias inside the subquery that restricts the rows. */
 	public static final String PRUNING_ALIAS = "t";
 
 	private final String tableExpression;

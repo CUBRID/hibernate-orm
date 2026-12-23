@@ -66,6 +66,7 @@ import static org.hibernate.query.sqm.ComparisonOperator.EQUAL;
 import static org.hibernate.query.sqm.ComparisonOperator.GREATER_THAN;
 import static org.hibernate.query.sqm.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static org.hibernate.query.sqm.ComparisonOperator.NOT_EQUAL;
+import static org.hibernate.sql.ast.spi.query.from.NamedTableReference.PRUNING_ALIAS;
 import static org.hibernate.sql.ast.spi.query.from.RestrictedTableReference.restrictionsOn;
 
 
@@ -830,45 +831,108 @@ public class AuditMappingImpl implements AuditMapping {
 		if ( owner != null ) {
 			final var persister = entityMappingType.getEntityPersister();
 			final var joinTable = tableReferenceJoin.getJoinedTableReference();
-			tableReferenceJoin.applyPredicate( createMaxRevisionRestriction(
-					persister, joinTable, owner.joinTableKey(), sqlAliasBaseGenerator, info, upperBound ) );
-
-			final var ownerTable = new NamedTableReference(
-					owner.auditTableName(),
-					sqlAliasBaseGenerator.createSqlAliasBase( SUBQUERY_ALIAS_STEM ).generateNewAlias()
-			);
-			final var modificationTypeQuery = new QuerySpec( false, 1 );
-			modificationTypeQuery.getFromClause().addRoot( new StandardTableGroup(
-					true,
-					new NavigablePath( "owner#audit" ),
-					persister,
-					ownerTable.getIdentificationVariable(),
-					ownerTable,
-					null,
-					null
-			) );
-			modificationTypeQuery.getSelectClause().addSqlSelection( new SqlSelectionImpl(
-					new ColumnReference( ownerTable, owner.modificationTypeMapping() ) ) );
-			final var ownerRestriction = new Junction( Junction.Nature.CONJUNCTION );
-			for ( int i = 0; i < owner.key().size(); i++ ) {
-				ownerRestriction.add( new ComparisonPredicate(
-						new ColumnReference( ownerTable, owner.key().get( i ) ),
-						EQUAL,
-						new ColumnReference( joinTable, owner.joinTableKey().get( i ) )
+			if ( requiresLateralJoin ) {
+				final var subqueryTable = new NamedTableReference( info.auditTableName(), PRUNING_ALIAS );
+				final var restriction = createKeyRestriction( tableReferenceJoin, subqueryTable );
+				restriction.add( createInverseTableRestriction(
+						persister,
+						subqueryTable,
+						info,
+						owner,
+						upperBound,
+						sqlAliasBaseGenerator
+				) );
+				joinTable.setPruningPredicate( restriction );
+			}
+			else {
+				tableReferenceJoin.applyPredicate( createInverseTableRestriction(
+						persister,
+						joinTable,
+						info,
+						owner,
+						upperBound,
+						sqlAliasBaseGenerator
 				) );
 			}
+		}
+	}
+
+	/**
+	 * Repeats the key comparisons of the given join for a lateral subquery which reads the
+	 * joined table. Without them, the subquery would look for the latest revision of every
+	 * row of the table, and not only of the rows which match the key.
+	 */
+	private static Junction createKeyRestriction(TableReferenceJoin tableReferenceJoin, TableReference subqueryTable) {
+		final var restriction = new Junction( Junction.Nature.CONJUNCTION );
+		if ( tableReferenceJoin.getPredicate() instanceof Junction joinCondition ) {
+			for ( var predicate : joinCondition.getPredicates() ) {
+				if ( predicate instanceof ComparisonPredicate keyComparison ) {
+					final var key = keyComparison.getRightHandExpression().getColumnReference();
+					restriction.add( new ComparisonPredicate(
+							keyComparison.getLeftHandExpression(),
+							EQUAL,
+							new ColumnReference( subqueryTable, key.getColumnExpression(), key.getJdbcMapping() )
+					) );
+				}
+			}
+		}
+		return restriction;
+	}
+
+	private Predicate createInverseTableRestriction(
+			TableGroupProducer tableGroupProducer,
+			TableReference joinTable,
+			TableAuditInfo info,
+			OwnerAuditInfo owner,
+			Expression upperBound,
+			SqlAliasBaseGenerator sqlAliasBaseGenerator
+	) {
+		final var restriction = new Junction( Junction.Nature.CONJUNCTION );
+		restriction.add( createMaxRevisionRestriction(
+				tableGroupProducer,
+				joinTable,
+				owner.joinTableKey(),
+				sqlAliasBaseGenerator,
+				info,
+				upperBound
+		) );
+
+		final var ownerTable = new NamedTableReference(
+				owner.auditTableName(),
+				sqlAliasBaseGenerator.createSqlAliasBase( SUBQUERY_ALIAS_STEM ).generateNewAlias()
+		);
+		final var modificationTypeQuery = new QuerySpec( false, 1 );
+		modificationTypeQuery.getFromClause().addRoot( new StandardTableGroup(
+				true,
+				new NavigablePath( "owner#audit" ),
+				tableGroupProducer,
+				ownerTable.getIdentificationVariable(),
+				ownerTable,
+				null,
+				null
+		) );
+		modificationTypeQuery.getSelectClause().addSqlSelection( new SqlSelectionImpl(
+				new ColumnReference( ownerTable, owner.modificationTypeMapping() ) ) );
+		final var ownerRestriction = new Junction( Junction.Nature.CONJUNCTION );
+		for ( int i = 0; i < owner.key().size(); i++ ) {
 			ownerRestriction.add( new ComparisonPredicate(
-					new ColumnReference( ownerTable, owner.changesetIdMapping() ),
+					new ColumnReference( ownerTable, owner.key().get( i ) ),
 					EQUAL,
-					new ColumnReference( joinTable, info.changesetIdMapping() )
-			) );
-			modificationTypeQuery.applyPredicate( ownerRestriction );
-			tableReferenceJoin.applyPredicate( new ComparisonPredicate(
-					new SelectStatement( modificationTypeQuery ),
-					NOT_EQUAL,
-					new JdbcLiteral<>( ModificationType.DEL, owner.modificationTypeMapping().getJdbcMapping() )
+					new ColumnReference( joinTable, owner.joinTableKey().get( i ) )
 			) );
 		}
+		ownerRestriction.add( new ComparisonPredicate(
+				new ColumnReference( ownerTable, owner.changesetIdMapping() ),
+				EQUAL,
+				new ColumnReference( joinTable, info.changesetIdMapping() )
+		) );
+		modificationTypeQuery.applyPredicate( ownerRestriction );
+		restriction.add( new ComparisonPredicate(
+				new SelectStatement( modificationTypeQuery ),
+				NOT_EQUAL,
+				new JdbcLiteral<>( ModificationType.DEL, owner.modificationTypeMapping().getJdbcMapping() )
+		) );
+		return restriction;
 	}
 
 	@Override
