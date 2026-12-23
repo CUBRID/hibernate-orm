@@ -27,6 +27,7 @@ import org.hibernate.audit.AuditLogFactory;
 import org.hibernate.testing.orm.junit.AuditedTest;
 import org.hibernate.testing.orm.junit.DialectFeatureChecks;
 import org.hibernate.testing.orm.junit.DomainModel;
+import org.hibernate.testing.orm.junit.Jira;
 import org.hibernate.testing.orm.junit.JiraKey;
 import org.hibernate.testing.orm.junit.RequiresDialectFeature;
 import org.hibernate.testing.orm.junit.ServiceRegistry;
@@ -71,6 +72,8 @@ class AuditInverseJoinTableTest {
 	}
 
 	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21457")
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsNestedJoinGroups.class)
 	void membershipAtEachChangeset(SessionFactoryScope scope) {
 		final var changesets = playerHistory( scope );
 
@@ -111,6 +114,8 @@ class AuditInverseJoinTableTest {
 	}
 
 	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21457")
+	@RequiresDialectFeature(feature = DialectFeatureChecks.SupportsNestedJoinGroups.class)
 	void membershipInAllChangesets(SessionFactoryScope scope) {
 		final var changesets = playerHistory( scope );
 		final var renamed = scope.fromTransaction( session -> {
