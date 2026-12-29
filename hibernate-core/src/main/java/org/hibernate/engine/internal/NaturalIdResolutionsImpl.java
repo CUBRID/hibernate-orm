@@ -18,7 +18,6 @@ import org.hibernate.stat.internal.StatsHelper;
 
 import java.io.Serializable;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -27,9 +26,11 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.unmodifiableCollection;
+import static org.hibernate.encryption.internal.EncryptionPlan.isRotatingNaturalId;
 import static org.hibernate.engine.internal.CacheHelper.fromSharedCache;
 import static org.hibernate.engine.internal.CacheHelper.readsHistory;
 import static org.hibernate.engine.internal.NaturalIdLogging.NATURAL_ID_LOGGER;
+import static org.hibernate.pretty.MessageHelper.naturalIdInfoString;
 
 public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializable {
 
@@ -85,15 +86,15 @@ public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializa
 			// resolve to it, and must not keep the resolution of current state out of the cache
 			return;
 		}
-		if ( NATURAL_ID_LOGGER.isTraceEnabled() ) {
-			NATURAL_ID_LOGGER.cachingNaturalIdResolutionFromLoad(
-					entityDescriptor.getEntityName(),
-					naturalId instanceof Object[] array ? Arrays.toString( array ) : naturalId,
-					id
-			);
-		}
 		final var naturalIdMapping = entityDescriptor.getNaturalIdMapping();
 		if ( naturalIdMapping != null ) {
+			if ( NATURAL_ID_LOGGER.isTraceEnabled() ) {
+				NATURAL_ID_LOGGER.cachingNaturalIdResolutionFromLoad(
+						entityDescriptor.getEntityName(),
+						naturalIdInfoString( entityDescriptor, naturalId ),
+						id
+				);
+			}
 			// 'justAddedLocally' is meant to handle the case where we would get double stats journaling
 			// from a single load event. The first put journal would come from the natural id resolution;
 			// the second comes from the entity loading. In this condition, we want to avoid the multiple
@@ -116,7 +117,7 @@ public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializa
 		if ( NATURAL_ID_LOGGER.isTraceEnabled() ) {
 			NATURAL_ID_LOGGER.locallyCachingNaturalIdResolution(
 					entityDescriptor.getEntityName(),
-					naturalId instanceof Object[] array ? Arrays.toString( array ) : naturalId,
+					naturalIdInfoString( entityDescriptor, naturalId ),
 					id
 			);
 		}
@@ -172,7 +173,7 @@ public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializa
 			if ( NATURAL_ID_LOGGER.isTraceEnabled() ) {
 				NATURAL_ID_LOGGER.removingLocallyCachedNaturalIdResolution(
 						entityDescriptor.getEntityName(),
-						naturalId instanceof Object[] array ? Arrays.toString( array ) : naturalId,
+						naturalIdInfoString( entityDescriptor, naturalId ),
 						id
 				);
 			}
@@ -194,7 +195,7 @@ public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializa
 	private Object removeNaturalIdCrossReference(Object id, Object naturalId, EntityPersister persister) {
 		validateNaturalId( persister, naturalId );
 		final Object sessionCachedNaturalId = removeSessionCachedNaturalIdValue( id, persister );
-		if ( persister.hasNaturalIdCache() ) {
+		if ( persister.hasNaturalIdCache() && !isRotatingNaturalId( persister ) ) {
 			final var session = session();
 			evictCachedNaturalId( naturalId, persister, session );
 			if ( sessionCachedNaturalId != null
@@ -260,6 +261,9 @@ public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializa
 		if ( cacheAccess != null ) {
 			final var rootEntityDescriptor = persister.getRootEntityDescriptor();
 			final var rootEntityPersister = rootEntityDescriptor.getEntityPersister();
+			if ( source != CachedNaturalIdValueSource.UPDATE && isRotatingNaturalId( rootEntityPersister ) ) {
+				return;
+			}
 			final Object cacheKey = cacheAccess.generateCacheKey( naturalIdValues, rootEntityPersister, session );
 			switch ( source ) {
 				case LOAD:
@@ -309,6 +313,10 @@ public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializa
 		final Object previousCacheKey =
 				cacheAccess.generateCacheKey( previousNaturalIdValues, rootEntityPersister, session );
 		if ( !cacheKey.equals( previousCacheKey ) ) {  // prevent identical re-caching, solves HHH-7309
+			if ( isRotatingNaturalId( rootEntityPersister ) ) {
+				invalidateRegion( session, cacheAccess );
+				return;
+			}
 			final var removalLock = cacheAccess.lockItem( session, previousCacheKey, null );
 			cacheAccess.remove( session, previousCacheKey );
 			final var lock = cacheAccess.lockItem( session, cacheKey, null );
@@ -461,6 +469,23 @@ public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializa
 		}
 	}
 
+	// During a rolling key change other factories may cache resolutions under
+	// either key. Invalidate both generations on a change or deletion.
+	private static void invalidateRegion(
+			@Nonnull SharedSessionContractImplementor session,
+			@Nonnull NaturalIdDataAccess cache
+	) {
+		final var lock = cache.lockRegion( session );
+		cache.removeAll( session );
+		if ( session.isTransactionInProgress() ) {
+			session.getTransactionCompletionCallbacks()
+					.registerCallback( (success, completing) -> cache.unlockRegion( lock, completing ) );
+		}
+		else {
+			cache.unlockRegion( lock, session );
+		}
+	}
+
 	@Override
 	public void removeSharedResolution(
 			@Nonnull Object id,
@@ -474,6 +499,10 @@ public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializa
 				//		(requires interaction from removeLocalNaturalIdCrossReference)
 				final var session = session();
 				final var persister = locatePersisterForKey( entityDescriptor.getEntityPersister() );
+				if ( isRotatingNaturalId( persister ) ) {
+					invalidateRegion( session, cacheAccess );
+					return;
+				}
 				final Object cacheKey = cacheAccess.generateCacheKey( naturalId, persister, session );
 				// Whether or not the removal is delayed, the resolution stays locked
 				// until the transaction completes, so that a transaction which read
@@ -597,8 +626,11 @@ public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializa
 			if ( identifier != null ) {
 				// Found in session cache
 				if ( NATURAL_ID_LOGGER.isTraceEnabled() ) {
-					NATURAL_ID_LOGGER.resolvedNaturalIdInSessionCache( naturalId, identifier,
-							entityDescriptor.getEntityName() );
+					NATURAL_ID_LOGGER.resolvedNaturalIdInSessionCache(
+							naturalIdInfoString( entityDescriptor, naturalId ),
+							identifier,
+							entityDescriptor.getEntityName()
+					);
 				}
 				return identifier;
 			}
@@ -609,7 +641,8 @@ public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializa
 		}
 
 		// Session cache miss, see if second-level caching is enabled
-		if ( !persister.hasNaturalIdCache() || readsHistory( session(), persister ) ) {
+		if ( !persister.hasNaturalIdCache() || readsHistory( session(), persister )
+				|| isRotatingNaturalId( persister ) ) {
 			return null;
 		}
 		else {
@@ -629,9 +662,11 @@ public class NaturalIdResolutionsImpl implements NaturalIdResolutions, Serializa
 					);
 				}
 				if ( NATURAL_ID_LOGGER.isTraceEnabled() ) {
-					// protected to avoid Arrays.toString call unless needed
-					NATURAL_ID_LOGGER.foundNaturalIdInSecondLevelCache( naturalId, id,
-							persister.getRootEntityName() );
+					NATURAL_ID_LOGGER.foundNaturalIdInSecondLevelCache(
+							naturalIdInfoString( persister, naturalId ),
+							id,
+							persister.getRootEntityName()
+					);
 				}
 				storeInResolutionCache( resolutionCache, persister, id, cachedNaturalId );
 				return id;
