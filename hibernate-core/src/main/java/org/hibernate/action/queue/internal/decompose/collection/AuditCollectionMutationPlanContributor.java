@@ -1,11 +1,16 @@
 package org.hibernate.action.queue.internal.decompose.collection;
 
 import org.hibernate.action.queue.spi.decompose.collection.CollectionMutationPlanContributor;
-import org.hibernate.action.queue.spi.decompose.collection.CollectionMutationTarget;
 
 import java.util.function.Consumer;
 
+import jakarta.annotation.Nonnull;
+import jakarta.annotation.Nullable;
+
 import org.hibernate.action.queue.spi.plan.FlushOperation;
+import org.hibernate.collection.spi.CollectionMutationInterpretation;
+import org.hibernate.collection.spi.PersistentCollection;
+import org.hibernate.collection.spi.PhysicalCollectionMutation;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.persister.collection.CollectionPersister;
 import org.hibernate.persister.collection.mutation.CollectionAuditSupport;
@@ -21,13 +26,25 @@ public class AuditCollectionMutationPlanContributor implements CollectionMutatio
 			CollectionPersister persister,
 			SessionFactoryImplementor sessionFactory) {
 		this.persister = persister;
-		this.auditSupport = new CollectionAuditSupport(
-				(CollectionMutationTarget) persister,
-				sessionFactory,
-				persister.getIndexColumnIsSettable(),
-				persister.getElementColumnIsSettable(),
-				persister.getAttributeMapping().getAuditMapping()
-		);
+		this.auditSupport = new CollectionAuditSupport( persister, sessionFactory );
+	}
+
+	@Override
+	public boolean requiresUpdateWithoutSql(
+			@Nonnull PersistentCollection<?> collection,
+			@Nullable CollectionMutationInterpretation interpretation
+	) {
+		// With a non-nullable foreign key, the entity actions may delete orphans
+		// without any collection SQL.
+		if ( !persister.hasOrphanDelete() || !collection.wasInitialized() ) {
+			return false;
+		}
+		// Reuse the removals already identified during flush, especially for bags.
+		if ( interpretation != null
+				&& interpretation.physicalMutation() instanceof PhysicalCollectionMutation.RowChanges rows ) {
+			return !rows.changes().removals().isEmpty();
+		}
+		return collection.hasDeletes( persister );
 	}
 
 	@Override
@@ -49,9 +66,15 @@ public class AuditCollectionMutationPlanContributor implements CollectionMutatio
 	}
 
 	@Override
+	public boolean requiresRemoveWithoutSql() {
+		// Deleting the owner or its children can end collection membership.
+		return true;
+	}
+
+	@Override
 	public void contributeAdditionalRemove(RemoveContext context, Consumer<FlushOperation> operations) {
 		final var collection = context.collection();
-		if ( collection != null ) {
+		if ( collection != null && CollectionAuditSupport.shouldAuditRemoval( persister, collection ) ) {
 			// Capture the snapshot while the current collection rows still exist.
 			collection.forceInitialization();
 			final var snapshot = collection.getStoredSnapshot();

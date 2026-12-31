@@ -2,7 +2,9 @@ package org.hibernate.temporal.audit.collection;
 
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import jakarta.persistence.JoinTable;
 import jakarta.persistence.ManyToMany;
+import jakarta.persistence.MapKey;
 import org.hibernate.annotations.Audited;
 import org.hibernate.audit.AuditLog;
 import org.hibernate.audit.AuditLogFactory;
@@ -11,8 +13,10 @@ import org.hibernate.cfg.StateManagementSettings;
 import org.hibernate.Hibernate;
 import org.hibernate.SharedSessionContract;
 import org.hibernate.temporal.spi.ChangesetIdentifierSupplier;
+import org.hibernate.testing.orm.junit.AfterClassTemplate;
 import org.hibernate.testing.orm.junit.DialectFeatureChecks;
 import org.hibernate.testing.orm.junit.DomainModel;
+import org.hibernate.testing.orm.junit.Jira;
 import org.hibernate.testing.orm.junit.RequiresDialectFeature;
 import org.hibernate.testing.orm.junit.ServiceRegistry;
 import org.hibernate.testing.orm.junit.AuditedTest;
@@ -27,7 +31,10 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestMethodOrder;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -65,6 +72,13 @@ class AuditManyToManyTest {
 	// Recreate scenario (IDs 10-19)
 	private int revRecCreate;  // Student(10) + Course(10)+Course(11)
 	private int revRecReplace; // clear, re-add Course(11) + new Course(12)
+
+	private int revDuplicate;
+	private int revRemoveOne;
+	private int revByName;
+	private int revAlgebra;
+	private int revGeometry;
+	private int revDropByName;
 
 	@BeforeClassTemplate
 	void initData(SessionFactoryScope scope) {
@@ -143,6 +157,71 @@ class AuditManyToManyTest {
 		sf.inTransaction( session -> session.find( Course.class, 60L ).name = "During enrollment" );
 		sf.inTransaction( session -> session.find( Student.class, 60L ).courses.clear() );
 		sf.inTransaction( session -> session.find( Course.class, 60L ).name = "After withdrawal" );
+
+		sf.inTransaction( session -> {
+			var student = new Student( 70L, "Eve" );
+			var course = session.find( Course.class, 10L );
+			student.courses.add( course );
+			student.courses.add( course );
+			session.persist( student );
+		} );
+		revDuplicate = currentTxId;
+		sf.inTransaction( session -> session.find( Student.class, 70L ).courses.remove( 0 ) );
+		revRemoveOne = currentTxId;
+
+		sf.inTransaction( session -> {
+			var student = new Student( 80L, "Dana" );
+			var math = new Course( 80L, "Math" );
+			session.persist( math );
+			var physics = session.find( Course.class, 2L );
+			student.coursesByName.put( math.name, math );
+			student.coursesByName.put( physics.name, physics );
+			session.persist( student );
+		} );
+		revByName = currentTxId;
+		sf.inTransaction( session -> session.find( Course.class, 80L ).name = "Algebra" );
+		revAlgebra = currentTxId;
+		sf.inTransaction( session -> session.find( Course.class, 80L ).name = "Geometry" );
+		revGeometry = currentTxId;
+		sf.inTransaction( session -> session.find( Student.class, 80L ).coursesByName.remove( "Geometry" ) );
+		revDropByName = currentTxId;
+	}
+
+	@AfterClassTemplate
+	void cleanUp(SessionFactoryScope scope) {
+		scope.dropData();
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21317")
+	void duplicateCourses(SessionFactoryScope scope) {
+		final var factory = scope.getSessionFactory();
+		try ( var session = factory.withOptions().atChangeset( revDuplicate ).openSession() ) {
+			assertEquals( 2, session.find( Student.class, 70L ).courses.size() );
+		}
+		try ( var session = factory.withOptions().atChangeset( revRemoveOne ).openSession() ) {
+			assertEquals( 1, session.find( Student.class, 70L ).courses.size() );
+		}
+	}
+
+	@Test
+	@Jira("https://hibernate.atlassian.net/browse/HHH-21559")
+	void mapKeyFromCourseName(SessionFactoryScope scope) {
+		try ( var auditLog = AuditLogFactory.create( scope.getSessionFactory() ) ) {
+			assertEquals( List.of( revByName, revDropByName ), auditLog.getChangesets( Student.class, 80L ) );
+			assertCourseNames( scope, auditLog, revByName, "Math", "Physics" );
+			assertCourseNames( scope, auditLog, revAlgebra, "Algebra", "Physics" );
+			assertCourseNames( scope, auditLog, revGeometry, "Geometry", "Physics" );
+			assertCourseNames( scope, auditLog, revDropByName, "Physics" );
+		}
+	}
+
+	private static void assertCourseNames(SessionFactoryScope scope, AuditLog auditLog, int revision, String... names) {
+		var expected = Set.of( names );
+		try ( var session = scope.getSessionFactory().withOptions().atChangeset( revision ).openSession() ) {
+			assertEquals( expected, session.find( Student.class, 80L ).coursesByName.keySet() );
+		}
+		assertEquals( expected, auditLog.find( Student.class, 80L, revision ).coursesByName.keySet() );
 	}
 
 	// --- Write side verification ---
@@ -389,6 +468,10 @@ class AuditManyToManyTest {
 		String name;
 		@ManyToMany
 		List<Course> courses = new ArrayList<>();
+		@ManyToMany
+		@JoinTable(name = "courses_by_name")
+		@MapKey(name = "name")
+		Map<String, Course> coursesByName = new HashMap<>();
 
 		Student() {
 		}

@@ -5,6 +5,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 
 import org.hibernate.action.queue.spi.decompose.collection.CollectionMutationTarget;
@@ -20,7 +21,8 @@ import org.hibernate.sql.ast.spi.query.expression.ColumnReference;
 import org.hibernate.sql.ast.spi.query.from.NamedTableReference;
 
 import static org.hibernate.internal.util.NullnessUtil.castNonNull;
-import static org.hibernate.persister.collection.mutation.AuditCollectionHelper.isIndexedElementCollection;
+import static org.hibernate.persister.collection.mutation.AuditCollectionHelper.elementIdentifiesRow;
+import static org.hibernate.persister.collection.mutation.AuditCollectionHelper.forEachIdentifierOrIndex;
 import static org.hibernate.persister.entity.mutation.BulkStatement.column;
 
 /// The tables copied to the audit log of an entity hierarchy. Collection
@@ -52,10 +54,14 @@ final class BulkAuditMapping {
 		return root instanceof UnionSubclassEntityPersister ? table : tables.get( 0 );
 	}
 
-	/// Only the physical column and its JDBC type are needed to copy an existing value.
-	record Column(String name, JdbcMapping type) {
-		Column(SelectableMapping selectable) {
-			this( selectable.getSelectionExpression(), selectable.getJdbcMapping() );
+	/// A column to copy, possibly a nullable part of a collection element.
+	record Column(@Nonnull String name, @Nonnull JdbcMapping type, boolean nullable) {
+		Column(@Nonnull String name, @Nonnull JdbcMapping type) {
+			this( name, type, false );
+		}
+
+		Column(@Nonnull SelectableMapping selectable) {
+			this( selectable.getSelectionExpression(), selectable.getJdbcMapping(), selectable.isNullable() );
 		}
 
 		ColumnReference reference(NamedTableReference table) {
@@ -166,16 +172,22 @@ final class BulkAuditMapping {
 	/// @param columns the columns the audit table copies from the collection table
 	/// @param keyColumns the columns of the foreign key to the owner
 	/// @param identityColumns the columns which identify an element of the collection
-	/// @param targetTable the table of the owner which holds the target of the foreign key
-	/// @param targetColumns the target columns of the foreign key
-	record AuditedCollection(
+	record CollectionTable(
 			String auditTableName,
 			List<Column> columns,
 			List<Column> keyColumns,
 			List<Column> identityColumns,
 			SelectableMapping changesetIdMapping,
 			SelectableMapping modificationTypeMapping,
-			@Nullable SelectableMapping invalidatingChangesetIdMapping,
+			@Nullable SelectableMapping invalidatingChangesetIdMapping
+	) {
+	}
+
+	/// The collection table and the owner columns used to identify removed owners in the change log.
+	/// @param targetTable the table of the owner which holds the target of the foreign key
+	/// @param targetColumns the target columns of the foreign key
+	record AuditedCollection(
+			CollectionTable table,
 			AuditedTable targetTable,
 			List<Column> targetColumns
 	) {
@@ -206,7 +218,7 @@ final class BulkAuditMapping {
 					// the rows of the join table of a to-one association are audited along with the element
 					&& audit.getModificationTypeMapping( collectionTableName( collection ) ) != null
 					&& collection.getOwnerEntityPersister().getRootEntityName().equals( root.getEntityName() ) ) {
-				result.add( auditedCollection( collection, attribute, audit ) );
+				result.add( auditedCollection( attribute, audit ) );
 			}
 		} );
 		return List.copyOf( result );
@@ -216,38 +228,39 @@ final class BulkAuditMapping {
 		return ( (CollectionMutationTarget) collection ).getCollectionTableMapping().getTableName();
 	}
 
-	private AuditedCollection auditedCollection(
-			CollectionPersister collection,
-			PluralAttributeMapping attribute,
-			AuditMapping audit
-	) {
-		final String tableName = collectionTableName( collection );
+	@Nonnull
+	private AuditedCollection auditedCollection(@Nonnull PluralAttributeMapping attribute, @Nonnull AuditMapping audit) {
 		final var key = attribute.getKeyDescriptor();
-		final List<Column> columns = new ArrayList<>();
-		key.getKeyPart().forEachSelectable( (index, selectable) -> columns.add( new Column( selectable ) ) );
-		final var keyColumns = List.copyOf( columns );
-		addIdentifierOrIndex( attribute, columns );
-		// The element of an indexed element collection is not part of its identity.
-		final int identitySize = columns.size();
-		addElement( attribute, columns );
-		final var identity = isIndexedElementCollection( attribute ) ? columns.subList( 0, identitySize ) : columns;
-
 		final var target = targetTable( key.getTargetTable() );
 		final List<Column> targetColumns = new ArrayList<>();
 		key.getTargetPart().forEachSelectable( (index, selectable) -> {
 			final String name = selectable.getSelectionExpression();
 			targetColumns.add( new Column( name, types.get( target.tableName, name ) ) );
 		} );
-		return new AuditedCollection(
+		return new AuditedCollection( collectionTable( attribute, audit ), target, List.copyOf( targetColumns ) );
+	}
+
+	@Nonnull
+	static CollectionTable collectionTable(@Nonnull PluralAttributeMapping attribute, @Nonnull AuditMapping audit) {
+		final String tableName = collectionTableName( attribute.getCollectionDescriptor() );
+		final var key = attribute.getKeyDescriptor();
+		final List<Column> columns = new ArrayList<>();
+		key.getKeyPart().forEachSelectable( (index, selectable) -> columns.add( new Column( selectable ) ) );
+		final var keyColumns = List.copyOf( columns );
+		forEachIdentifierOrIndex( attribute, (index, selectable) -> columns.add( new Column( selectable ) ) );
+		// A collection id or the index of an element collection identifies the row independently of its value.
+		final int identitySize = columns.size();
+		addElement( attribute, columns );
+		final var identity = elementIdentifiesRow( attribute ) ? columns : columns.subList( 0, identitySize );
+
+		return new CollectionTable(
 				audit.resolveTableName( tableName ),
 				List.copyOf( columns ),
 				keyColumns,
 				List.copyOf( identity ),
 				audit.getChangesetIdMapping( tableName ),
 				castNonNull( audit.getModificationTypeMapping( tableName ) ),
-				audit.getInvalidatingChangesetIdMapping( tableName ),
-				target,
-				List.copyOf( targetColumns )
+				audit.getInvalidatingChangesetIdMapping( tableName )
 		);
 	}
 
@@ -258,16 +271,6 @@ final class BulkAuditMapping {
 			}
 		}
 		return tables.get( 0 );
-	}
-
-	private static void addIdentifierOrIndex(PluralAttributeMapping attribute, List<Column> columns) {
-		final var id = attribute.getIdentifierDescriptor();
-		if ( id != null ) {
-			id.forEachSelectable( (index, selectable) -> columns.add( new Column( selectable ) ) );
-		}
-		else if ( attribute.getIndexDescriptor() != null ) {
-			attribute.getIndexDescriptor().forEachInsertable( (index, selectable) -> columns.add( new Column( selectable ) ) );
-		}
 	}
 
 	private static void addElement(PluralAttributeMapping attribute, List<Column> columns) {

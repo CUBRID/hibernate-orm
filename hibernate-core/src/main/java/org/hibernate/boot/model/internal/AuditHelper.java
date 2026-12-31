@@ -39,15 +39,10 @@ import org.hibernate.mapping.Table;
 import org.hibernate.mapping.TableOwner;
 import org.hibernate.mapping.UnionSubclass;
 import org.hibernate.mapping.Value;
-import org.hibernate.metamodel.mapping.EmbeddableMappingType;
-import org.hibernate.metamodel.mapping.EntityMappingType;
 import org.hibernate.models.spi.ClassDetails;
 import org.hibernate.models.spi.MemberDetails;
 import org.hibernate.persister.state.internal.AuditStateManagement;
 import org.hibernate.resource.beans.spi.ManagedBeanRegistry;
-import org.hibernate.sql.ast.spi.creation.SqlAstCreationState;
-import org.hibernate.sql.results.graph.FetchParent;
-import org.hibernate.sql.results.graph.Fetchable;
 import org.hibernate.temporal.spi.ChangesetCoordinator;
 
 import jakarta.annotation.Nonnull;
@@ -60,7 +55,6 @@ import static org.hibernate.audit.AuditStrategy.VALIDITY;
 import static org.hibernate.cfg.StateManagementSettings.AUDIT_STRATEGY;
 import static org.hibernate.internal.util.StringHelper.isBlank;
 import static org.hibernate.internal.util.StringHelper.nullIfBlank;
-import static org.hibernate.metamodel.mapping.internal.CurrentState.readsCurrentState;
 
 /**
  * Helper for building audit log tables in the boot model.
@@ -188,13 +182,21 @@ public final class AuditHelper {
 							Byte.class, auditLogTable, context );
 			auditLogTable.addColumn( changesetIdColumn );
 			auditLogTable.addColumn( modificationTypeColumn );
-			if ( auditable instanceof Collection ) {
-				// Collection audit PK: (REV, all_source_cols)
-				createAuditPrimaryKey( auditLogTable, changesetIdColumn, table.getColumns() );
+			if ( auditable instanceof Collection collection && !table.hasPrimaryKey() ) {
+				// A bag may contain equal elements, and a set may have nullable element columns.
+				final var columns = new ArrayList<Column>();
+				for ( var column : collection.getKey().getColumns() ) {
+					columns.add( auditLogTable.getColumn( column ) );
+				}
+				columns.add( changesetIdColumn );
+				new IndexBinder( context ).bindIndex( auditLogTable, columns );
 			}
 			else {
-				// Entity audit PK: (REV, entity_id_cols) from source table's PK
 				createAuditPrimaryKey( auditLogTable, changesetIdColumn, table.getPrimaryKey().getColumns() );
+				if ( auditable instanceof Collection collection && ( collection.isIndexed() || collection.isIdentified() ) ) {
+					// A replacement may have both a DEL and an ADD for the same key and revision.
+					auditLogTable.getPrimaryKey().addColumn( modificationTypeColumn );
+				}
 			}
 			enableAudit( auditable, auditLogTable, changesetIdColumn, modificationTypeColumn );
 			createChangesetForeignKey( auditLogTable, changesetIdColumn, context );
@@ -1179,43 +1181,6 @@ public final class AuditHelper {
 		return property.getValue().getTable() == table
 				|| persistentClass instanceof UnionSubclass && persistentClass.getTable() == table
 						&& persistentClass.getTableClosure().contains( property.getValue().getTable() );
-	}
-
-	// --- Runtime helpers ---
-
-	/**
-	 * Whether the given fetchable is excluded from auditing and the
-	 * current context is loading from an audit table. Returns
-	 * {@code false} immediately when there is no temporal identifier
-	 * (the common case for non-audit queries).
-	 */
-	public static boolean isFetchableAuditExcluded(
-			@Nonnull FetchParent fetchParent,
-			@Nonnull Fetchable fetchable,
-			@Nonnull SqlAstCreationState creationState) {
-		final var influencers = creationState.getLoadQueryInfluencers();
-		if ( influencers.getTemporalIdentifier() == null ) {
-			return false;
-		}
-		final var attr = fetchable.asAttributeMapping();
-		if ( attr == null || attr.getStateArrayPosition() < 0 ) {
-			return false;
-		}
-		final int position = attr.getStateArrayPosition();
-		final var declaringType = attr.getDeclaringType();
-		final boolean excluded = declaringType instanceof EntityMappingType entity
-				? entity.getEntityPersister().isPropertyAuditedExcluded( position )
-				: declaringType instanceof EmbeddableMappingType embeddable
-						&& embeddable.isAttributeAuditedExcluded( position );
-		if ( !excluded ) {
-			return false;
-		}
-		final var owner = attr.findContainingEntityMapping();
-		return owner != null && owner.getAuditMapping() != null
-				&& !readsCurrentState(
-						creationState.getFromClauseAccess().findTableGroup( fetchParent.getNavigablePath() ),
-						creationState
-				);
 	}
 
 	@Nonnull

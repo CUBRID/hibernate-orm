@@ -230,11 +230,13 @@ public final class CollectionMutationPreparer {
 						() -> new PreCollectionRemoveEvent( endpoint.persister(), collection, session, affectedOwner ),
 						PreCollectionRemoveEventListener::onPreRemoveCollection
 				);
+		final boolean removalRequired = endpoint.persister().getStateManagement()
+				.prepareCollectionSnapshot( endpoint, collection, true, session );
 		mutationConsumer.accept( preparedMutation(
 				PreparedCollectionMutation.Kind.REMOVE,
 				collection,
 				endpoint,
-				input.emptySnapshot() || input.removalSkipped(),
+				input.removalSkipped() || input.emptySnapshot() && !removalRequired,
 				affectedOwner,
 				affectedOwnerId,
 				input.hasQueuedOperations(),
@@ -258,6 +260,8 @@ public final class CollectionMutationPreparer {
 						() -> new PreCollectionUpdateEvent( endpoint.persister(), collection, session ),
 						PreCollectionUpdateEventListener::onPreUpdateCollection
 				);
+		endpoint.persister().getStateManagement()
+				.prepareCollectionSnapshot( endpoint, collection, false, session );
 		mutationConsumer.accept( preparedMutation(
 				PreparedCollectionMutation.Kind.UPDATE,
 				collection,
